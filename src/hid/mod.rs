@@ -1,0 +1,1483 @@
+pub mod ble_gatt;
+pub mod features;
+pub mod protocol;
+pub mod win_hid;
+
+use std::collections::HashMap;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
+use crate::catalog::{
+    classify_receiver_transport, lookup_cid_name, lookup_pid, receiver_fallback_device_hint,
+};
+use crate::config::SavedDeviceSettings;
+use crate::hid::ble_gatt::{enumerate_logitech_ble_devices, BleGattChannel, DiscoveredBleDevice};
+use crate::hid::features::{battery, haptic, keyboard, mouse, reprog, root};
+use crate::hid::protocol::{
+    FeatureCache, HidppChannel, HidppError, HidppPacket, DEVICE_INDEX_DIRECT,
+};
+use crate::hid::win_hid::{enumerate_logitech_hidpp_groups, DiscoveredHidGroup, WinHidChannel};
+use crate::types::{
+    DeviceEvent, DeviceKind, DeviceSnapshot, HardwareCommand, LightingState, OnboardMode,
+    TransportType, WheelMode, LOGITECH_VID,
+};
+
+struct ActiveDeviceNode {
+    snapshot: DeviceSnapshot,
+    channel_idx: Option<usize>,
+    cache: Option<FeatureCache>,
+}
+
+pub struct HardwareEngine {
+    channels: Vec<Box<dyn HidppChannel>>,
+    devices: Vec<ActiveDeviceNode>,
+}
+
+impl HardwareEngine {
+    pub fn new() -> Self {
+        Self {
+            channels: Vec::new(),
+            devices: Vec::new(),
+        }
+    }
+
+    pub fn snapshots(&self) -> Vec<DeviceSnapshot> {
+        self.devices.iter().map(|d| d.snapshot.clone()).collect()
+    }
+
+    /// Discovers and hydrates all connected (and paired receiver-slot) Logitech peripherals across USB, LIGHTSPEED, Bolt, Unifying, and BLE GATT.
+    pub fn refresh_all(&mut self, saved_settings: &HashMap<String, SavedDeviceSettings>) {
+        self.undivert_all();
+        self.devices.clear();
+        self.channels.clear();
+
+        // 1. Enumerate USB / Receiver / Bluetooth HOGP HID++ collections
+        let hid_groups = enumerate_logitech_hidpp_groups();
+        for group in &hid_groups {
+            self.discover_win_hid_group(group);
+        }
+
+        // 2. Enumerate Bluetooth Low Energy Direct GATT (`00010000-0000-1000-8000-011f2000046d`) devices (e.g. MX Master 4 `0xB042`)
+        let ble_devices = enumerate_logitech_ble_devices();
+        for ble in &ble_devices {
+            // Skip if an online HOGP device with the exact same PID is already active
+            let already_active = self.devices.iter().any(|d| {
+                d.snapshot.online
+                    && d.snapshot.product_id == ble.product_id
+                    && matches!(
+                        d.snapshot.transport,
+                        TransportType::BluetoothHid | TransportType::BluetoothLeGatt
+                    )
+            });
+            if !already_active {
+                self.discover_ble_device(ble);
+            }
+        }
+
+        // Sort: Online devices first, Mice & Keyboards before Receivers/Unknown, stable by name
+        self.devices.sort_by(|a, b| {
+            b.snapshot
+                .online
+                .cmp(&a.snapshot.online)
+                .then_with(|| device_kind_rank(a.snapshot.kind).cmp(&device_kind_rank(b.snapshot.kind)))
+                .then_with(|| a.snapshot.name.cmp(&b.snapshot.name))
+        });
+
+        // Re-apply any user-saved settings to newly discovered online devices
+        let ids: Vec<String> = self
+            .devices
+            .iter()
+            .filter(|d| d.snapshot.online)
+            .map(|d| d.snapshot.id.clone())
+            .collect();
+        for id in ids {
+            if let Some(saved) = saved_settings.get(&id) {
+                self.apply_saved_settings(&id, saved);
+            }
+        }
+    }
+
+    fn discover_win_hid_group(&mut self, group: &DiscoveredHidGroup) {
+        let cat_entry = lookup_pid(group.product_id);
+        let is_receiver = cat_entry.map(|e| e.is_receiver).unwrap_or_else(|| {
+            matches!(group.product_id, 0xC500..=0xC5FF)
+        });
+
+        let mut ch = match WinHidChannel::open(group) {
+            Ok(c) => c,
+            Err(HidppError::SharingViolation(msg)) => {
+                let name = cat_entry
+                    .map(|e| e.name.to_string())
+                    .or_else(|| group.product_string.clone())
+                    .unwrap_or_else(|| format!("Logitech Device (0x{:04X})", group.product_id));
+                let kind = cat_entry.map(|e| e.kind).unwrap_or(DeviceKind::Unknown);
+                let transport = if is_receiver {
+                    classify_receiver_transport(group.product_id)
+                } else if group.usage_page == 0xFF43 && group.product_id >= 0xB000 {
+                    TransportType::BluetoothHid
+                } else {
+                    TransportType::UsbWired
+                };
+                self.devices.push(ActiveDeviceNode {
+                    snapshot: DeviceSnapshot {
+                        id: format!("conflict:{:04x}:{}", group.product_id, group.group_key),
+                        name,
+                        codename: cat_entry.map(|e| e.codename.to_string()),
+                        vendor_id: group.vendor_id,
+                        product_id: group.product_id,
+                        wpid: None,
+                        serial: group.serial_string.clone(),
+                        kind,
+                        transport,
+                        device_index: DEVICE_INDEX_DIRECT,
+                        online: false,
+                        sharing_conflict: Some(msg),
+                        firmware_version: None,
+                        protocol_version: None,
+                        supported_features: Vec::new(),
+                        battery: None,
+                        dpi: None,
+                        report_rate: None,
+                        smartshift: None,
+                        hires_scroll: None,
+                        thumbwheel: None,
+                        haptic: None,
+                        lighting: None,
+                        onboard_profiles: None,
+                        keyboard_features: None,
+                        host_switch: None,
+                        controls: Vec::new(),
+                    },
+                    channel_idx: None,
+                    cache: None,
+                });
+                return;
+            }
+            Err(_) => return,
+        };
+
+        if is_receiver {
+            let transport = classify_receiver_transport(group.product_id);
+            let is_bolt = transport == TransportType::LogiBolt;
+            root::enable_receiver_notifications(&mut ch);
+            let paired_slots = root::query_receiver_paired_slots(&mut ch, is_bolt);
+
+            let candidate_slots: Vec<u8> = if !paired_slots.is_empty() {
+                paired_slots.iter().map(|s| s.slot).collect()
+            } else if transport == TransportType::Lightspeed {
+                vec![1, 2]
+            } else {
+                (1..=6).collect()
+            };
+
+            let ch_idx = self.channels.len();
+            self.channels.push(Box::new(ch));
+
+            let mut found_any_for_receiver = false;
+            for slot in candidate_slots {
+                let slot_meta = paired_slots.iter().find(|s| s.slot == slot);
+                match root::ping_protocol(&mut *self.channels[ch_idx], slot, 220) {
+                    Ok(proto) => {
+                        let node = self.hydrate_online_device(
+                            ch_idx,
+                            slot,
+                            proto,
+                            group.product_id,
+                            slot_meta.and_then(|m| m.wpid),
+                            slot_meta.and_then(|m| m.name.clone()),
+                            slot_meta.map(|m| m.kind),
+                            group.serial_string.clone(),
+                            transport,
+                            None,
+                        );
+                        self.devices.push(node);
+                        found_any_for_receiver = true;
+                    }
+                    Err(HidppError::DeviceOffline | HidppError::Timeout) => {
+                        if let Some(meta) = slot_meta {
+                            let wpid_cat = meta.wpid.and_then(lookup_pid);
+                            let name = meta
+                                .name
+                                .clone()
+                                .or_else(|| wpid_cat.map(|c| c.name.to_string()))
+                                .or_else(|| {
+                                    receiver_fallback_device_hint(group.product_id)
+                                        .map(|(n, _)| n.to_string())
+                                })
+                                .unwrap_or_else(|| {
+                                    format!("Paired {} Device (Slot {})", transport.badge_label(), slot)
+                                });
+                            let kind = if meta.kind != DeviceKind::Unknown {
+                                meta.kind
+                            } else {
+                                wpid_cat
+                                    .map(|c| c.kind)
+                                    .or_else(|| {
+                                        receiver_fallback_device_hint(group.product_id).map(|(_, k)| k)
+                                    })
+                                    .unwrap_or(DeviceKind::Unknown)
+                            };
+                            let id = format!(
+                                "rx:{:04x}:slot{}:{:04x}",
+                                group.product_id,
+                                slot,
+                                meta.wpid.unwrap_or(0)
+                            );
+                            self.devices.push(ActiveDeviceNode {
+                                snapshot: DeviceSnapshot {
+                                    id,
+                                    name,
+                                    codename: wpid_cat.map(|c| c.codename.to_string()),
+                                    vendor_id: LOGITECH_VID,
+                                    product_id: group.product_id,
+                                    wpid: meta.wpid,
+                                    serial: None,
+                                    kind,
+                                    transport,
+                                    device_index: slot,
+                                    online: false,
+                                    sharing_conflict: None,
+                                    firmware_version: None,
+                                    protocol_version: None,
+                                    supported_features: Vec::new(),
+                                    battery: None,
+                                    dpi: None,
+                                    report_rate: None,
+                                    smartshift: None,
+                                    hires_scroll: None,
+                                    thumbwheel: None,
+                                    haptic: None,
+                                    lighting: None,
+                                    onboard_profiles: None,
+                                    keyboard_features: None,
+                                    host_switch: None,
+                                    controls: Vec::new(),
+                                },
+                                channel_idx: Some(ch_idx),
+                                cache: None,
+                            });
+                            found_any_for_receiver = true;
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+
+            // If a dedicated LIGHTSPEED receiver (like G305 `0xC53F` or G515 `0xC547`) is plugged in
+            // and its paired mouse/keyboard is currently powered off & didn't answer `0xB5`, still show a clean sleeping card!
+            if !found_any_for_receiver {
+                if let Some((hint_name, hint_kind)) = receiver_fallback_device_hint(group.product_id) {
+                    self.devices.push(ActiveDeviceNode {
+                        snapshot: DeviceSnapshot {
+                            id: format!("rx:{:04x}:slot1:hint", group.product_id),
+                            name: hint_name.to_string(),
+                            codename: cat_entry.map(|c| c.codename.to_string()),
+                            vendor_id: LOGITECH_VID,
+                            product_id: group.product_id,
+                            wpid: None,
+                            serial: group.serial_string.clone(),
+                            kind: hint_kind,
+                            transport,
+                            device_index: 1,
+                            online: false,
+                            sharing_conflict: None,
+                            firmware_version: None,
+                            protocol_version: None,
+                            supported_features: Vec::new(),
+                            battery: None,
+                            dpi: None,
+                            report_rate: None,
+                            smartshift: None,
+                            hires_scroll: None,
+                            thumbwheel: None,
+                            haptic: None,
+                            lighting: None,
+                            onboard_profiles: None,
+                            keyboard_features: None,
+                            host_switch: None,
+                            controls: Vec::new(),
+                        },
+                        channel_idx: Some(ch_idx),
+                        cache: None,
+                    });
+                }
+            }
+        } else {
+            // Direct USB Wired or Bluetooth HOGP HID++ device
+            let transport = if (0xB000..=0xBFFF).contains(&group.product_id) {
+                TransportType::BluetoothHid
+            } else {
+                cat_entry
+                    .and_then(|c| c.default_transport)
+                    .unwrap_or(TransportType::UsbWired)
+            };
+
+            let probe = root::ping_protocol(&mut ch, DEVICE_INDEX_DIRECT, 260)
+                .map(|p| (DEVICE_INDEX_DIRECT, p))
+                .or_else(|_| root::ping_protocol(&mut ch, 0x01, 220).map(|p| (0x01, p)));
+
+            if let Ok((dev_idx, proto)) = probe {
+                let ch_idx = self.channels.len();
+                self.channels.push(Box::new(ch));
+                let node = self.hydrate_online_device(
+                    ch_idx,
+                    dev_idx,
+                    proto,
+                    group.product_id,
+                    None,
+                    group.product_string.clone(),
+                    cat_entry.map(|c| c.kind),
+                    group.serial_string.clone(),
+                    transport,
+                    None,
+                );
+                self.devices.push(node);
+            }
+        }
+    }
+
+    fn discover_ble_device(&mut self, ble: &DiscoveredBleDevice) {
+        let cat_entry = lookup_pid(ble.product_id);
+        let fallback_kind = cat_entry.map(|c| c.kind).unwrap_or_else(|| {
+            let lower = ble.name.to_ascii_lowercase();
+            if lower.contains("key") || lower.contains("craft") || lower.contains("k380") || lower.contains("g515") {
+                DeviceKind::Keyboard
+            } else if lower.contains("ergo") {
+                DeviceKind::Trackball
+            } else {
+                DeviceKind::Mouse
+            }
+        });
+        let clean_name = cat_entry
+            .map(|c| c.name.to_string())
+            .unwrap_or_else(|| ble.name.clone());
+
+        if !ble.connected {
+            self.devices.push(ActiveDeviceNode {
+                snapshot: DeviceSnapshot {
+                    id: format!("ble:{:012x}", ble.ble_address),
+                    name: clean_name,
+                    codename: cat_entry.map(|c| c.codename.to_string()),
+                    vendor_id: ble.vendor_id,
+                    product_id: ble.product_id,
+                    wpid: None,
+                    serial: Some(format!("{:012X}", ble.ble_address)),
+                    kind: fallback_kind,
+                    transport: TransportType::BluetoothLeGatt,
+                    device_index: DEVICE_INDEX_DIRECT,
+                    online: false,
+                    sharing_conflict: None,
+                    firmware_version: None,
+                    protocol_version: None,
+                    supported_features: Vec::new(),
+                    battery: ble.fallback_battery.clone(),
+                    dpi: None,
+                    report_rate: None,
+                    smartshift: None,
+                    hires_scroll: None,
+                    thumbwheel: None,
+                    haptic: None,
+                    lighting: None,
+                    onboard_profiles: None,
+                    keyboard_features: None,
+                    host_switch: None,
+                    controls: Vec::new(),
+                },
+                channel_idx: None,
+                cache: None,
+            });
+            return;
+        }
+
+        match BleGattChannel::open(ble) {
+            Ok(mut ble_ch) => {
+                let probe = root::ping_protocol(&mut ble_ch, DEVICE_INDEX_DIRECT, 420)
+                    .map(|p| (DEVICE_INDEX_DIRECT, p))
+                    .or_else(|_| root::ping_protocol(&mut ble_ch, 0x01, 300).map(|p| (0x01, p)));
+
+                let ch_idx = self.channels.len();
+                self.channels.push(Box::new(ble_ch));
+
+                if let Ok((dev_idx, proto)) = probe {
+                    let mut node = self.hydrate_online_device(
+                        ch_idx,
+                        dev_idx,
+                        proto,
+                        ble.product_id,
+                        None,
+                        Some(clean_name),
+                        Some(fallback_kind),
+                        Some(format!("{:012X}", ble.ble_address)),
+                        TransportType::BluetoothLeGatt,
+                        ble.fallback_battery.clone(),
+                    );
+                    node.snapshot.id = format!("ble:{:012x}", ble.ble_address);
+                    self.devices.push(node);
+                } else {
+                    // Connected over BLE with standard Battery Service `0x180F` even if HID++ GATT is still waking
+                    self.devices.push(ActiveDeviceNode {
+                        snapshot: DeviceSnapshot {
+                            id: format!("ble:{:012x}", ble.ble_address),
+                            name: clean_name,
+                            codename: cat_entry.map(|c| c.codename.to_string()),
+                            vendor_id: ble.vendor_id,
+                            product_id: ble.product_id,
+                            wpid: None,
+                            serial: Some(format!("{:012X}", ble.ble_address)),
+                            kind: fallback_kind,
+                            transport: TransportType::BluetoothLeGatt,
+                            device_index: DEVICE_INDEX_DIRECT,
+                            online: true,
+                            sharing_conflict: None,
+                            firmware_version: None,
+                            protocol_version: None,
+                            supported_features: Vec::new(),
+                            battery: ble.fallback_battery.clone(),
+                            dpi: None,
+                            report_rate: None,
+                            smartshift: None,
+                            hires_scroll: None,
+                            thumbwheel: None,
+                            haptic: None,
+                            lighting: None,
+                            onboard_profiles: None,
+                            keyboard_features: None,
+                            host_switch: None,
+                            controls: Vec::new(),
+                        },
+                        channel_idx: Some(ch_idx),
+                        cache: None,
+                    });
+                }
+            }
+            Err(_) => {
+                // Still show BLE connected device with standard GATT battery if GATT HID++ open failed
+                self.devices.push(ActiveDeviceNode {
+                    snapshot: DeviceSnapshot {
+                        id: format!("ble:{:012x}", ble.ble_address),
+                        name: clean_name,
+                        codename: cat_entry.map(|c| c.codename.to_string()),
+                        vendor_id: ble.vendor_id,
+                        product_id: ble.product_id,
+                        wpid: None,
+                        serial: Some(format!("{:012X}", ble.ble_address)),
+                        kind: fallback_kind,
+                        transport: TransportType::BluetoothLeGatt,
+                        device_index: DEVICE_INDEX_DIRECT,
+                        online: ble.connected,
+                        sharing_conflict: None,
+                        firmware_version: None,
+                        protocol_version: None,
+                        supported_features: Vec::new(),
+                        battery: ble.fallback_battery.clone(),
+                        dpi: None,
+                        report_rate: None,
+                        smartshift: None,
+                        hires_scroll: None,
+                        thumbwheel: None,
+                        haptic: None,
+                        lighting: None,
+                        onboard_profiles: None,
+                        keyboard_features: None,
+                        host_switch: None,
+                        controls: Vec::new(),
+                    },
+                    channel_idx: None,
+                    cache: None,
+                });
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn hydrate_online_device(
+        &mut self,
+        ch_idx: usize,
+        device_index: u8,
+        protocol: (u8, u8),
+        product_id: u16,
+        wpid: Option<u16>,
+        fallback_name: Option<String>,
+        fallback_kind: Option<DeviceKind>,
+        fallback_serial: Option<String>,
+        transport: TransportType,
+        fallback_battery: Option<crate::types::BatteryInfo>,
+    ) -> ActiveDeviceNode {
+        let mut cache = FeatureCache::new(device_index, protocol);
+        let ch = &mut *self.channels[ch_idx];
+
+        if protocol.0 >= 2 {
+            root::populate_feature_set(ch, &mut cache);
+        }
+
+        let (hidpp_name, hidpp_kind) = root::query_device_name_and_kind(ch, &mut cache);
+        let (fw_ver, unit_serial) = root::query_firmware_and_serial(ch, &mut cache);
+
+        let effective_pid = wpid.unwrap_or(product_id);
+        let cat = lookup_pid(effective_pid).or_else(|| lookup_pid(product_id));
+
+        let name = hidpp_name
+            .or_else(|| cat.filter(|c| !c.is_receiver).map(|c| c.name.to_string()))
+            .or(fallback_name)
+            .or_else(|| {
+                receiver_fallback_device_hint(product_id).map(|(n, _)| n.to_string())
+            })
+            .unwrap_or_else(|| format!("Logitech Peripheral (0x{effective_pid:04X})"));
+
+        let kind = hidpp_kind
+            .filter(|&k| k != DeviceKind::Unknown)
+            .or_else(|| cat.filter(|c| !c.is_receiver).map(|c| c.kind))
+            .or(fallback_kind.filter(|&k| k != DeviceKind::Unknown && k != DeviceKind::Receiver))
+            .or_else(|| receiver_fallback_device_hint(product_id).map(|(_, k)| k))
+            .unwrap_or(DeviceKind::Mouse);
+
+        let serial = unit_serial.or(fallback_serial);
+        let id = if let Some(ref s) = serial {
+            format!("{}:{:04x}:{}", transport.badge_label().to_ascii_lowercase().replace(' ', "_"), effective_pid, s)
+        } else {
+            format!(
+                "{}:{:04x}:slot{}",
+                transport.badge_label().to_ascii_lowercase().replace(' ', "_"),
+                product_id,
+                device_index
+            )
+        };
+
+        let battery = battery::query_battery(ch, &mut cache).or(fallback_battery);
+        let dpi = mouse::query_dpi(ch, &mut cache);
+        let report_rate = mouse::query_report_rate(ch, &mut cache);
+        let smartshift = mouse::query_smartshift(ch, &mut cache);
+        let hires_scroll = mouse::query_hires_scroll(ch, &mut cache);
+        let thumbwheel = mouse::query_thumbwheel(ch, &mut cache);
+        let haptic = haptic::query_haptic(ch, &mut cache);
+        let lighting = keyboard::query_lighting(ch, &mut cache);
+        let onboard_profiles = keyboard::query_onboard_profiles(ch, &mut cache);
+        let keyboard_features = keyboard::query_keyboard_features(ch, &mut cache);
+        let host_switch = reprog::query_host_switch(ch, &mut cache);
+        let controls = reprog::query_reprog_controls(ch, &mut cache, |cid| {
+            let label = lookup_cid_name(cid);
+            if label == "Custom HID++ Control" {
+                format!("Control 0x{cid:04X}")
+            } else {
+                label.to_string()
+            }
+        });
+
+        let supported_features = cache.all_sorted();
+
+        ActiveDeviceNode {
+            snapshot: DeviceSnapshot {
+                id,
+                name,
+                codename: cat.filter(|c| !c.is_receiver).map(|c| c.codename.to_string()),
+                vendor_id: LOGITECH_VID,
+                product_id,
+                wpid,
+                serial,
+                kind,
+                transport,
+                device_index,
+                online: true,
+                sharing_conflict: None,
+                firmware_version: fw_ver,
+                protocol_version: Some(protocol),
+                supported_features,
+                battery,
+                dpi,
+                report_rate,
+                smartshift,
+                hires_scroll,
+                thumbwheel,
+                haptic,
+                lighting,
+                onboard_profiles,
+                keyboard_features,
+                host_switch,
+                controls,
+            },
+            channel_idx: Some(ch_idx),
+            cache: Some(cache),
+        }
+    }
+
+    pub fn apply_saved_settings(&mut self, device_id: &str, saved: &SavedDeviceSettings) {
+        if let Some(dpi) = saved.dpi {
+            let _ = self.handle_command(HardwareCommand::SetDpi {
+                device_id: device_id.to_string(),
+                dpi,
+            });
+        }
+        if let Some(presets) = &saved.dpi_presets {
+            if let Some(node) = self.devices.iter_mut().find(|d| d.snapshot.id == device_id) {
+                if let Some(dpi_state) = &mut node.snapshot.dpi {
+                    if !presets.is_empty() {
+                        dpi_state.presets = presets.clone();
+                        dpi_state.active_stage = dpi_state
+                            .presets
+                            .iter()
+                            .position(|&p| p == dpi_state.current_dpi)
+                            .unwrap_or(0);
+                    }
+                }
+            }
+        }
+        if let Some(hz) = saved.report_rate_hz {
+            let _ = self.handle_command(HardwareCommand::SetReportRate {
+                device_id: device_id.to_string(),
+                hz,
+            });
+        }
+        if let (Some(mode), Some(auto), Some(thresh)) = (
+            saved.smartshift_mode,
+            saved.smartshift_auto,
+            saved.smartshift_threshold,
+        ) {
+            let _ = self.handle_command(HardwareCommand::SetSmartShift {
+                device_id: device_id.to_string(),
+                mode,
+                auto_disengage: auto,
+                threshold: thresh,
+            });
+        }
+        if saved.hires_scroll.is_some() || saved.invert_vertical_scroll.is_some() {
+            let cur = self
+                .devices
+                .iter()
+                .find(|d| d.snapshot.id == device_id)
+                .and_then(|d| d.snapshot.hires_scroll.clone());
+            if let Some(c) = cur {
+                let _ = self.handle_command(HardwareCommand::SetHiResScroll {
+                    device_id: device_id.to_string(),
+                    hires_enabled: saved.hires_scroll.unwrap_or(c.hires_enabled),
+                    inverted: saved.invert_vertical_scroll.unwrap_or(c.inverted),
+                });
+            }
+        }
+        if let Some(inv_tw) = saved.invert_thumbwheel {
+            let div = self
+                .devices
+                .iter()
+                .find(|d| d.snapshot.id == device_id)
+                .and_then(|d| d.snapshot.thumbwheel.as_ref())
+                .map(|t| t.diverted)
+                .unwrap_or(false);
+            let _ = self.handle_command(HardwareCommand::SetThumbwheel {
+                device_id: device_id.to_string(),
+                inverted: inv_tw,
+                diverted: div,
+            });
+        }
+        if let (Some(en), Some(lvl)) = (saved.haptic_enabled, saved.haptic_level) {
+            let _ = self.handle_command(HardwareCommand::SetHaptic {
+                device_id: device_id.to_string(),
+                enabled: en,
+                level: lvl,
+            });
+        }
+        if let (Some(effect), Some(rgb)) = (saved.lighting_effect, saved.lighting_rgb) {
+            let _ = self.handle_command(HardwareCommand::SetLighting {
+                device_id: device_id.to_string(),
+                effect,
+                rgb,
+                brightness: saved.lighting_brightness.unwrap_or(100),
+                speed: saved.lighting_speed.unwrap_or(5),
+            });
+        }
+        if let Some(fn_inv) = saved.fn_inverted {
+            let _ = self.handle_command(HardwareCommand::SetFnInversion {
+                device_id: device_id.to_string(),
+                inverted: fn_inv,
+            });
+        }
+        if let Some(gm) = saved.game_mode {
+            let _ = self.handle_command(HardwareCommand::SetGameMode {
+                device_id: device_id.to_string(),
+                enabled: gm,
+            });
+        }
+    }
+
+    /// Configures runtime HID++ `0x1B04` diversion on gesture / haptic / custom CIDs so hardware special buttons emit events.
+    pub fn sync_diverted_cids(&mut self, wanted_cids: &[u16]) {
+        for dev in &mut self.devices {
+            let (Some(ch_idx), Some(cache)) = (dev.channel_idx, dev.cache.as_mut()) else {
+                continue;
+            };
+            let ch = &mut *self.channels[ch_idx];
+            for ctrl in &mut dev.snapshot.controls {
+                if !ctrl.divertable || ctrl.cid == 0x0050 || ctrl.cid == 0x0051 {
+                    continue;
+                }
+                let should_divert = wanted_cids.contains(&ctrl.cid);
+                if ctrl.diverted != should_divert
+                    && reprog::set_control_divert(
+                        ch,
+                        cache,
+                        ctrl.cid,
+                        should_divert,
+                        ctrl.raw_xy_capable,
+                    )
+                    .is_ok()
+                {
+                    ctrl.diverted = should_divert;
+                }
+            }
+        }
+    }
+
+    pub fn any_diverted(&self) -> bool {
+        self.devices
+            .iter()
+            .any(|d| d.snapshot.controls.iter().any(|c| c.diverted))
+    }
+
+    pub fn undivert_all(&mut self) {
+        for dev in &mut self.devices {
+            let (Some(ch_idx), Some(cache)) = (dev.channel_idx, dev.cache.as_mut()) else {
+                continue;
+            };
+            let ch = &mut *self.channels[ch_idx];
+            for ctrl in &mut dev.snapshot.controls {
+                if ctrl.diverted {
+                    let _ = reprog::set_control_divert(ch, cache, ctrl.cid, false, ctrl.raw_xy_capable);
+                    ctrl.diverted = false;
+                }
+            }
+        }
+    }
+
+    /// Polls batteries on all online devices; also wakes/hydrates any previously sleeping slot that came online.
+    pub fn poll_batteries(&mut self) -> Vec<DeviceEvent> {
+        let mut events = Vec::new();
+        let mut any_changed = false;
+
+        for idx in 0..self.devices.len() {
+            let (Some(ch_idx), Some(cache)) = (
+                self.devices[idx].channel_idx,
+                self.devices[idx].cache.as_mut(),
+            ) else {
+                continue;
+            };
+            let ch = &mut *self.channels[ch_idx];
+            if let Some(new_bat) = battery::query_battery(ch, cache) {
+                if self.devices[idx].snapshot.battery.as_ref() != Some(&new_bat) {
+                    self.devices[idx].snapshot.battery = Some(new_bat.clone());
+                    any_changed = true;
+                    events.push(DeviceEvent::BatteryChanged {
+                        device_id: self.devices[idx].snapshot.id.clone(),
+                        device_name: self.devices[idx].snapshot.name.clone(),
+                        battery: new_bat,
+                    });
+                }
+            }
+        }
+
+        if any_changed {
+            events.push(DeviceEvent::SnapshotsUpdated(self.snapshots()));
+        }
+        events
+    }
+
+    /// Drains asynchronous HID++ notifications (`sw_id == 0`) from all open channels without blocking.
+    pub fn drain_async_events(&mut self) -> Vec<DeviceEvent> {
+        let mut events = Vec::new();
+        let mut snapshots_dirty = false;
+
+        for ch_idx in 0..self.channels.len() {
+            let packets = self.channels[ch_idx].drain_notifications();
+            for pkt in packets {
+                self.process_notification_packet(ch_idx, &pkt, &mut events, &mut snapshots_dirty);
+            }
+        }
+
+        if snapshots_dirty {
+            events.push(DeviceEvent::SnapshotsUpdated(self.snapshots()));
+        }
+        events
+    }
+
+    fn process_notification_packet(
+        &mut self,
+        ch_idx: usize,
+        pkt: &HidppPacket,
+        events: &mut Vec<DeviceEvent>,
+        snapshots_dirty: &mut bool,
+    ) {
+        // HID++ 1.0 wireless receiver connect/disconnect broadcast (`sub_id == 0x41` or `0x42`)
+        if (pkt.sub_id == 0x41 || pkt.sub_id == 0x42) && !pkt.payload.is_empty() {
+            let link_sleep = (pkt.payload[0] & 0x40) != 0;
+            if let Some(dev_pos) = self.devices.iter().position(|d| {
+                d.channel_idx == Some(ch_idx) && d.snapshot.device_index == pkt.device_index
+            }) {
+                let new_online = !link_sleep;
+                if new_online && self.devices[dev_pos].cache.is_none() {
+                    // Device just woke up from wireless sleep! Hydrate its full HID++ feature set immediately!
+                    let slot = self.devices[dev_pos].snapshot.device_index;
+                    let pid = self.devices[dev_pos].snapshot.product_id;
+                    let wpid = self.devices[dev_pos].snapshot.wpid;
+                    let prev_name = Some(self.devices[dev_pos].snapshot.name.clone());
+                    let prev_kind = Some(self.devices[dev_pos].snapshot.kind);
+                    let prev_serial = self.devices[dev_pos].snapshot.serial.clone();
+                    let transport = self.devices[dev_pos].snapshot.transport;
+                    if let Ok(proto) = root::ping_protocol(&mut *self.channels[ch_idx], slot, 260) {
+                        self.devices[dev_pos] = self.hydrate_online_device(
+                            ch_idx,
+                            slot,
+                            proto,
+                            pid,
+                            wpid,
+                            prev_name,
+                            prev_kind,
+                            prev_serial,
+                            transport,
+                            None,
+                        );
+                        *snapshots_dirty = true;
+                        return;
+                    }
+                }
+                if self.devices[dev_pos].snapshot.online != new_online {
+                    self.devices[dev_pos].snapshot.online = new_online;
+                    if !new_online {
+                        self.devices[dev_pos].cache = None;
+                    }
+                    *snapshots_dirty = true;
+                }
+            }
+            return;
+        }
+
+        let Some(dev) = self.devices.iter_mut().find(|d| {
+            d.channel_idx == Some(ch_idx)
+                && (d.snapshot.device_index == pkt.device_index
+                    || d.snapshot.device_index == DEVICE_INDEX_DIRECT)
+        }) else {
+            return;
+        };
+
+        let Some(cache) = dev.cache.as_ref() else {
+            return;
+        };
+        let Some(feature_id) = cache.get_feature_id(pkt.sub_id) else {
+            return;
+        };
+
+        match feature_id {
+            battery::FEAT_UNIFIED_BATTERY
+            | battery::FEAT_BATTERY_STATUS
+            | battery::FEAT_BATTERY_VOLTAGE
+            | battery::FEAT_ADC_MEASUREMENT => {
+                if let Some(bat) = battery::decode_battery_notification(feature_id, &pkt.payload) {
+                    if dev.snapshot.battery.as_ref() != Some(&bat) {
+                        dev.snapshot.battery = Some(bat.clone());
+                        *snapshots_dirty = true;
+                        events.push(DeviceEvent::BatteryChanged {
+                            device_id: dev.snapshot.id.clone(),
+                            device_name: dev.snapshot.name.clone(),
+                            battery: bat,
+                        });
+                    }
+                }
+            }
+            reprog::FEAT_REPROG_CONTROLS_V4 => {
+                if let Some((cids_opt, xy_opt)) =
+                    reprog::decode_reprog_notification(pkt.function_id(), &pkt.payload)
+                {
+                    events.push(DeviceEvent::DivertedControlEvent {
+                        device_id: dev.snapshot.id.clone(),
+                        pressed_cids: cids_opt.unwrap_or_default(),
+                        raw_xy: xy_opt,
+                    });
+                }
+            }
+            mouse::FEAT_THUMBWHEEL => {
+                if pkt.function_id() == 0x00 && pkt.payload.len() >= 2 {
+                    let rot = i16::from_be_bytes([pkt.payload[0], pkt.payload[1]]);
+                    if rot != 0 {
+                        events.push(DeviceEvent::ThumbwheelEvent {
+                            device_id: dev.snapshot.id.clone(),
+                            rotation: rot,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn handle_command(&mut self, cmd: HardwareCommand) -> Result<bool, HidppError> {
+        match cmd {
+            HardwareCommand::SetDpi { device_id, dpi } => {
+                let Some(dev) = self.devices.iter_mut().find(|d| d.snapshot.id == device_id) else {
+                    return Ok(false);
+                };
+                let (Some(ch_idx), Some(cache)) = (dev.channel_idx, dev.cache.as_mut()) else {
+                    return Err(HidppError::DeviceOffline);
+                };
+                let clamped = if let Some(st) = &dev.snapshot.dpi {
+                    let step = st.step_dpi.max(1);
+                    let c = dpi.clamp(st.min_dpi, st.max_dpi);
+                    st.min_dpi + ((c - st.min_dpi) / step) * step
+                } else {
+                    dpi
+                };
+                mouse::set_dpi(&mut *self.channels[ch_idx], cache, clamped)?;
+                if let Some(st) = &mut dev.snapshot.dpi {
+                    st.current_dpi = clamped;
+                    if let Some(pos) = st.presets.iter().position(|&p| p == clamped) {
+                        st.active_stage = pos;
+                    } else if st.active_stage < st.presets.len() {
+                        st.presets[st.active_stage] = clamped;
+                    }
+                }
+                Ok(true)
+            }
+            HardwareCommand::SetDpiPresets {
+                device_id,
+                presets,
+                active_stage,
+            } => {
+                let Some(dev) = self.devices.iter_mut().find(|d| d.snapshot.id == device_id) else {
+                    return Ok(false);
+                };
+                if presets.is_empty() {
+                    return Ok(false);
+                }
+                let stage = active_stage.min(presets.len() - 1);
+                let target_dpi = presets[stage];
+                let (Some(ch_idx), Some(cache)) = (dev.channel_idx, dev.cache.as_mut()) else {
+                    return Err(HidppError::DeviceOffline);
+                };
+                mouse::set_dpi(&mut *self.channels[ch_idx], cache, target_dpi)?;
+                if let Some(st) = &mut dev.snapshot.dpi {
+                    st.presets = presets;
+                    st.active_stage = stage;
+                    st.current_dpi = target_dpi;
+                }
+                Ok(true)
+            }
+            HardwareCommand::CycleDpiStage { device_id } => {
+                let target_id = device_id.or_else(|| {
+                    self.devices
+                        .iter()
+                        .find(|d| d.snapshot.online && d.snapshot.dpi.is_some())
+                        .map(|d| d.snapshot.id.clone())
+                });
+                let Some(id) = target_id else {
+                    return Ok(false);
+                };
+                let next_pair = self
+                    .devices
+                    .iter()
+                    .find(|d| d.snapshot.id == id)
+                    .and_then(|d| d.snapshot.dpi.as_ref())
+                    .and_then(|st| {
+                        if st.presets.is_empty() {
+                            None
+                        } else {
+                            let next_stage = (st.active_stage + 1) % st.presets.len();
+                            Some((st.presets.clone(), next_stage))
+                        }
+                    });
+                if let Some((presets, next_stage)) = next_pair {
+                    return self.handle_command(HardwareCommand::SetDpiPresets {
+                        device_id: id,
+                        presets,
+                        active_stage: next_stage,
+                    });
+                }
+                Ok(false)
+            }
+            HardwareCommand::SetReportRate { device_id, hz } => {
+                let Some(dev) = self.devices.iter_mut().find(|d| d.snapshot.id == device_id) else {
+                    return Ok(false);
+                };
+                let (Some(ch_idx), Some(cache)) = (dev.channel_idx, dev.cache.as_mut()) else {
+                    return Err(HidppError::DeviceOffline);
+                };
+                mouse::set_report_rate(&mut *self.channels[ch_idx], cache, hz)?;
+                if let Some(rr) = &mut dev.snapshot.report_rate {
+                    rr.current_hz = hz;
+                }
+                Ok(true)
+            }
+            HardwareCommand::SetSmartShift {
+                device_id,
+                mode,
+                auto_disengage,
+                threshold,
+            } => {
+                let Some(dev) = self.devices.iter_mut().find(|d| d.snapshot.id == device_id) else {
+                    return Ok(false);
+                };
+                let (Some(ch_idx), Some(cache)) = (dev.channel_idx, dev.cache.as_mut()) else {
+                    return Err(HidppError::DeviceOffline);
+                };
+                mouse::set_smartshift(
+                    &mut *self.channels[ch_idx],
+                    cache,
+                    mode,
+                    auto_disengage,
+                    threshold,
+                )?;
+                if let Some(ss) = &mut dev.snapshot.smartshift {
+                    ss.wheel_mode = mode;
+                    ss.auto_disengage = auto_disengage;
+                    ss.threshold = threshold.clamp(1, 50);
+                }
+                Ok(true)
+            }
+            HardwareCommand::ToggleSmartShiftMode { device_id } => {
+                let target = device_id.or_else(|| {
+                    self.devices
+                        .iter()
+                        .find(|d| d.snapshot.online && d.snapshot.smartshift.is_some())
+                        .map(|d| d.snapshot.id.clone())
+                });
+                let Some(id) = target else {
+                    return Ok(false);
+                };
+                let next = self
+                    .devices
+                    .iter()
+                    .find(|d| d.snapshot.id == id)
+                    .and_then(|d| d.snapshot.smartshift.as_ref())
+                    .map(|ss| {
+                        let new_mode = match ss.wheel_mode {
+                            WheelMode::Ratchet => WheelMode::FreeSpin,
+                            WheelMode::FreeSpin => WheelMode::Ratchet,
+                        };
+                        (new_mode, ss.auto_disengage, ss.threshold)
+                    });
+                if let Some((mode, auto, thresh)) = next {
+                    return self.handle_command(HardwareCommand::SetSmartShift {
+                        device_id: id,
+                        mode,
+                        auto_disengage: auto,
+                        threshold: thresh,
+                    });
+                }
+                Ok(false)
+            }
+            HardwareCommand::SetHiResScroll {
+                device_id,
+                hires_enabled,
+                inverted,
+            } => {
+                let Some(dev) = self.devices.iter_mut().find(|d| d.snapshot.id == device_id) else {
+                    return Ok(false);
+                };
+                let (Some(ch_idx), Some(cache)) = (dev.channel_idx, dev.cache.as_mut()) else {
+                    return Err(HidppError::DeviceOffline);
+                };
+                mouse::set_hires_scroll(&mut *self.channels[ch_idx], cache, hires_enabled, inverted)?;
+                if let Some(hr) = &mut dev.snapshot.hires_scroll {
+                    hr.hires_enabled = hires_enabled;
+                    hr.inverted = inverted;
+                }
+                Ok(true)
+            }
+            HardwareCommand::SetThumbwheel {
+                device_id,
+                inverted,
+                diverted,
+            } => {
+                let Some(dev) = self.devices.iter_mut().find(|d| d.snapshot.id == device_id) else {
+                    return Ok(false);
+                };
+                let (Some(ch_idx), Some(cache)) = (dev.channel_idx, dev.cache.as_mut()) else {
+                    return Err(HidppError::DeviceOffline);
+                };
+                mouse::set_thumbwheel(&mut *self.channels[ch_idx], cache, inverted, diverted)?;
+                if let Some(tw) = &mut dev.snapshot.thumbwheel {
+                    tw.inverted = inverted;
+                    tw.diverted = diverted;
+                }
+                Ok(true)
+            }
+            HardwareCommand::SetHaptic {
+                device_id,
+                enabled,
+                level,
+            } => {
+                let Some(dev) = self.devices.iter_mut().find(|d| d.snapshot.id == device_id) else {
+                    return Ok(false);
+                };
+                let (Some(ch_idx), Some(cache)) = (dev.channel_idx, dev.cache.as_mut()) else {
+                    return Err(HidppError::DeviceOffline);
+                };
+                haptic::set_haptic_level(&mut *self.channels[ch_idx], cache, enabled, level)?;
+                if let Some(hp) = &mut dev.snapshot.haptic {
+                    hp.enabled = enabled;
+                    hp.level = level.clamp(0, 100);
+                }
+                Ok(true)
+            }
+            HardwareCommand::PlayHapticWaveform {
+                device_id,
+                waveform,
+            } => {
+                let target = device_id.or_else(|| {
+                    self.devices
+                        .iter()
+                        .find(|d| d.snapshot.online && d.snapshot.haptic.is_some())
+                        .map(|d| d.snapshot.id.clone())
+                });
+                let Some(id) = target else {
+                    return Ok(false);
+                };
+                let Some(dev) = self.devices.iter_mut().find(|d| d.snapshot.id == id) else {
+                    return Ok(false);
+                };
+                let (Some(ch_idx), Some(cache)) = (dev.channel_idx, dev.cache.as_mut()) else {
+                    return Err(HidppError::DeviceOffline);
+                };
+                haptic::play_haptic_waveform(&mut *self.channels[ch_idx], cache, waveform)?;
+                Ok(false)
+            }
+            HardwareCommand::SetLighting {
+                device_id,
+                effect,
+                rgb,
+                brightness,
+                speed,
+            } => {
+                let Some(dev) = self.devices.iter_mut().find(|d| d.snapshot.id == device_id) else {
+                    return Ok(false);
+                };
+                let (Some(ch_idx), Some(cache)) = (dev.channel_idx, dev.cache.as_mut()) else {
+                    return Err(HidppError::DeviceOffline);
+                };
+                let proto = keyboard::set_lighting(
+                    &mut *self.channels[ch_idx],
+                    cache,
+                    effect,
+                    rgb,
+                    brightness,
+                    speed,
+                )?;
+                dev.snapshot.lighting = Some(LightingState {
+                    protocol: proto,
+                    effect,
+                    rgb,
+                    brightness: brightness.clamp(0, 100),
+                    speed: speed.clamp(1, 10),
+                    software_control: true,
+                });
+                // When software RGB is claimed, reflect SoftwareControl mode on onboard profiles if present
+                if let Some(op) = &mut dev.snapshot.onboard_profiles {
+                    op.mode = OnboardMode::SoftwareControl;
+                }
+                Ok(true)
+            }
+            HardwareCommand::SetOnboardMode {
+                device_id,
+                mode,
+                slot,
+            } => {
+                let Some(dev) = self.devices.iter_mut().find(|d| d.snapshot.id == device_id) else {
+                    return Ok(false);
+                };
+                let (Some(ch_idx), Some(cache)) = (dev.channel_idx, dev.cache.as_mut()) else {
+                    return Err(HidppError::DeviceOffline);
+                };
+                keyboard::set_onboard_mode_and_slot(&mut *self.channels[ch_idx], cache, mode, slot)?;
+                if let Some(op) = &mut dev.snapshot.onboard_profiles {
+                    op.mode = mode;
+                    op.active_slot = slot.clamp(1, op.slot_count.max(1));
+                }
+                Ok(true)
+            }
+            HardwareCommand::SetFnInversion {
+                device_id,
+                inverted,
+            } => {
+                let Some(dev) = self.devices.iter_mut().find(|d| d.snapshot.id == device_id) else {
+                    return Ok(false);
+                };
+                let (Some(ch_idx), Some(cache)) = (dev.channel_idx, dev.cache.as_mut()) else {
+                    return Err(HidppError::DeviceOffline);
+                };
+                keyboard::set_fn_inversion(&mut *self.channels[ch_idx], cache, inverted)?;
+                if let Some(kf) = &mut dev.snapshot.keyboard_features {
+                    kf.fn_inverted = Some(inverted);
+                }
+                Ok(true)
+            }
+            HardwareCommand::SetGameMode { device_id, enabled } => {
+                let Some(dev) = self.devices.iter_mut().find(|d| d.snapshot.id == device_id) else {
+                    return Ok(false);
+                };
+                let (Some(ch_idx), Some(cache)) = (dev.channel_idx, dev.cache.as_mut()) else {
+                    return Err(HidppError::DeviceOffline);
+                };
+                keyboard::set_game_mode(&mut *self.channels[ch_idx], cache, enabled)?;
+                if let Some(kf) = &mut dev.snapshot.keyboard_features {
+                    kf.game_mode_enabled = Some(enabled);
+                }
+                Ok(true)
+            }
+            HardwareCommand::SwitchHost {
+                device_id,
+                host_index,
+            } => {
+                let target = device_id.or_else(|| {
+                    self.devices
+                        .iter()
+                        .find(|d| d.snapshot.online && d.snapshot.host_switch.is_some())
+                        .map(|d| d.snapshot.id.clone())
+                });
+                let Some(id) = target else {
+                    return Ok(false);
+                };
+                let Some(dev) = self.devices.iter_mut().find(|d| d.snapshot.id == id) else {
+                    return Ok(false);
+                };
+                let (Some(ch_idx), Some(cache)) = (dev.channel_idx, dev.cache.as_mut()) else {
+                    return Err(HidppError::DeviceOffline);
+                };
+                reprog::switch_host(&mut *self.channels[ch_idx], cache, host_index)?;
+                if let Some(hs) = &mut dev.snapshot.host_switch {
+                    hs.current_host = host_index.min(hs.num_hosts.saturating_sub(1));
+                }
+                Ok(true)
+            }
+            HardwareCommand::SetControlDivert {
+                device_id,
+                cid,
+                diverted,
+            } => {
+                let Some(dev) = self.devices.iter_mut().find(|d| d.snapshot.id == device_id) else {
+                    return Ok(false);
+                };
+                let (Some(ch_idx), Some(cache)) = (dev.channel_idx, dev.cache.as_mut()) else {
+                    return Err(HidppError::DeviceOffline);
+                };
+                let raw_xy = dev
+                    .snapshot
+                    .controls
+                    .iter()
+                    .find(|c| c.cid == cid)
+                    .map(|c| c.raw_xy_capable)
+                    .unwrap_or(false);
+                reprog::set_control_divert(&mut *self.channels[ch_idx], cache, cid, diverted, raw_xy)?;
+                if let Some(ctrl) = dev.snapshot.controls.iter_mut().find(|c| c.cid == cid) {
+                    ctrl.diverted = diverted;
+                }
+                Ok(true)
+            }
+            HardwareCommand::SyncDivertCids { wanted_cids } => {
+                self.sync_diverted_cids(&wanted_cids);
+                Ok(false)
+            }
+            HardwareCommand::RefreshAll | HardwareCommand::PollBatteries | HardwareCommand::Shutdown => {
+                Ok(false)
+            }
+        }
+    }
+}
+
+impl Default for HardwareEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for HardwareEngine {
+    fn drop(&mut self) {
+        self.undivert_all();
+    }
+}
+
+fn device_kind_rank(kind: DeviceKind) -> u8 {
+    match kind {
+        DeviceKind::Mouse | DeviceKind::Trackball => 0,
+        DeviceKind::Keyboard | DeviceKind::Numpad => 1,
+        DeviceKind::Headset | DeviceKind::Touchpad => 2,
+        DeviceKind::Unknown => 3,
+        DeviceKind::Receiver => 4,
+    }
+}
+
+/// Performs a one-shot hardware discovery scan (initializing WinRT MTA COM on the current thread if needed).
+pub fn probe_connected_devices_once() -> Vec<DeviceSnapshot> {
+    let com_initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+    let mut engine = HardwareEngine::new();
+    engine.refresh_all(&HashMap::new());
+    let out = engine.snapshots();
+    drop(engine);
+    if com_initialized {
+        unsafe {
+            CoUninitialize();
+        }
+    }
+    out
+}
+
+pub struct HidWorkerHandle {
+    pub cmd_tx: Sender<HardwareCommand>,
+    join_handle: Option<JoinHandle<()>>,
+}
+
+impl HidWorkerHandle {
+    /// Spawns the low-overhead event-driven HID++/BLE background thread.
+    /// When `wakeup_callback` is provided, it is invoked after emitting events so a Win32 message loop wakes immediately (`PostMessageW`).
+    pub fn spawn<F>(
+        event_tx: Sender<DeviceEvent>,
+        initial_saved: HashMap<String, SavedDeviceSettings>,
+        initial_divert_cids: Vec<u16>,
+        poll_interval_secs: u64,
+        wakeup_callback: F,
+    ) -> Self
+    where
+        F: Fn() + Send + 'static,
+    {
+        let (cmd_tx, cmd_rx): (Sender<HardwareCommand>, Receiver<HardwareCommand>) = mpsc::channel();
+        let join_handle = thread::Builder::new()
+            .name("logifeather-hid".into())
+            .stack_size(256 * 1024) // Slim 256 KB thread stack to minimize private memory footprint!
+            .spawn(move || {
+                let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+                run_worker_loop(
+                    cmd_rx,
+                    event_tx,
+                    initial_saved,
+                    initial_divert_cids,
+                    poll_interval_secs.max(30),
+                    wakeup_callback,
+                );
+                if com_ok {
+                    unsafe {
+                        CoUninitialize();
+                    }
+                }
+            })
+            .expect("spawn hid worker");
+
+        Self {
+            cmd_tx,
+            join_handle: Some(join_handle),
+        }
+    }
+
+    pub fn send(&self, cmd: HardwareCommand) {
+        let _ = self.cmd_tx.send(cmd);
+    }
+
+    pub fn shutdown(&mut self) {
+        let _ = self.cmd_tx.send(HardwareCommand::Shutdown);
+        if let Some(jh) = self.join_handle.take() {
+            let _ = jh.join();
+        }
+    }
+}
+
+impl Drop for HidWorkerHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn run_worker_loop<F>(
+    cmd_rx: Receiver<HardwareCommand>,
+    event_tx: Sender<DeviceEvent>,
+    mut saved_map: HashMap<String, SavedDeviceSettings>,
+    mut divert_cids: Vec<u16>,
+    poll_interval_secs: u64,
+    wakeup: F,
+) where
+    F: Fn(),
+{
+    let mut engine = HardwareEngine::new();
+    engine.refresh_all(&saved_map);
+    if !divert_cids.is_empty() {
+        engine.sync_diverted_cids(&divert_cids);
+    }
+    let _ = event_tx.send(DeviceEvent::SnapshotsUpdated(engine.snapshots()));
+    wakeup();
+
+    let poll_duration = Duration::from_secs(poll_interval_secs);
+    let mut last_battery_poll = Instant::now();
+
+    loop {
+        let wait_step = if engine.any_diverted() {
+            Duration::from_millis(25)
+        } else {
+            Duration::from_millis(1200)
+        };
+
+        match cmd_rx.recv_timeout(wait_step) {
+            Ok(HardwareCommand::Shutdown) => {
+                engine.undivert_all();
+                break;
+            }
+            Ok(HardwareCommand::RefreshAll) => {
+                engine.refresh_all(&saved_map);
+                if !divert_cids.is_empty() {
+                    engine.sync_diverted_cids(&divert_cids);
+                }
+                let _ = event_tx.send(DeviceEvent::SnapshotsUpdated(engine.snapshots()));
+                wakeup();
+                last_battery_poll = Instant::now();
+            }
+            Ok(HardwareCommand::SyncDivertCids { wanted_cids }) => {
+                divert_cids = wanted_cids;
+                engine.sync_diverted_cids(&divert_cids);
+            }
+            Ok(HardwareCommand::PollBatteries) => {
+                let evs = engine.poll_batteries();
+                if !evs.is_empty() {
+                    for ev in evs {
+                        let _ = event_tx.send(ev);
+                    }
+                    wakeup();
+                }
+                last_battery_poll = Instant::now();
+            }
+            Ok(cmd) => match engine.handle_command(cmd) {
+                Ok(true) => {
+                    let snaps = engine.snapshots();
+                    for s in &snaps {
+                        if s.online {
+                            saved_map
+                                .entry(s.id.clone())
+                                .or_default()
+                                .apply_from_snapshot(s);
+                        }
+                    }
+                    let _ = event_tx.send(DeviceEvent::SnapshotsUpdated(snaps));
+                    wakeup();
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    let _ = event_tx.send(DeviceEvent::StatusBanner(err.to_string()));
+                    wakeup();
+                }
+            },
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+
+        let async_evs = engine.drain_async_events();
+        if !async_evs.is_empty() {
+            for ev in async_evs {
+                let _ = event_tx.send(ev);
+            }
+            wakeup();
+        }
+
+        if last_battery_poll.elapsed() >= poll_duration {
+            let bat_evs = engine.poll_batteries();
+            if !bat_evs.is_empty() {
+                for ev in bat_evs {
+                    let _ = event_tx.send(ev);
+                }
+                wakeup();
+            }
+            last_battery_poll = Instant::now();
+        }
+    }
+}

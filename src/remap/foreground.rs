@@ -1,4 +1,4 @@
-use super::{RemapUiEvent, Shared};
+use super::{RemapUiEvent, Shared, State};
 use windows::{
     core::PWSTR,
     Win32::{
@@ -44,14 +44,33 @@ pub(super) fn refresh(shared: &Shared, force: bool) {
         if !force && s.exe == exe {
             return;
         }
-        s.exe = exe;
-        let exe_name = s.exe.clone().unwrap_or_default();
-        let profile = s.config.matching_app_profile(&exe_name);
-        RemapUiEvent::ForegroundAppChanged {
-            exe_name,
-            profile_name: profile.map(|p| p.name.clone()),
-            dpi_override: profile.and_then(|p| p.dpi_override),
+        if s.exe != exe {
+            s.exe = exe;
+            s.forced_profile = None;
         }
+        current(&s)
+    };
+    (shared.callback)(event);
+}
+
+fn current(state: &State) -> RemapUiEvent {
+    let profile = state.profile();
+    RemapUiEvent::ForegroundAppChanged {
+        exe_name: state.exe.clone().unwrap_or_default(),
+        profile_name: profile.map(|p| p.name.clone()),
+        dpi_override: profile.and_then(|p| p.dpi_override),
+    }
+}
+
+/// Applies the named profile until another program comes to the front, or ends that early.
+pub(super) fn toggle_forced_profile(shared: &Shared, name: &str) {
+    let event = {
+        let mut s = shared.state.lock().unwrap();
+        s.forced_profile = match s.forced_profile.as_deref() {
+            Some(active) if active == name => None,
+            _ => Some(name.to_owned()),
+        };
+        current(&s)
     };
     (shared.callback)(event);
 }

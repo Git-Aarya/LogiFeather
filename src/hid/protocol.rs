@@ -146,7 +146,9 @@ impl HidppPacket {
 
     pub fn is_notification(&self) -> bool {
         // The address in receiver link reports is not a FAP software ID.
-        matches!(self.sub_id, 0x41 | 0x42) || self.sw_id() == 0
+        matches!(self.sub_id, 0x41 | 0x42)
+            || (self.device_index == 255 && matches!(self.sub_id, 0x4a | 0x4d..=0x4f | 0x53 | 0x54))
+            || self.sw_id() == 0
     }
 
     /// Serializes into a standard HID report buffer (`7`, `20`, or `64` bytes).
@@ -249,7 +251,9 @@ impl BleGattFraming {
         match self {
             Self::FullReport20 => HidppPacket::from_hid_bytes(raw),
             Self::NoReportId19 => {
-                if raw.len() == LONG_PACKET_LEN && (raw[0] == REPORT_ID_LONG || raw[0] == REPORT_ID_SHORT) {
+                if raw.len() == LONG_PACKET_LEN
+                    && (raw[0] == REPORT_ID_LONG || raw[0] == REPORT_ID_SHORT)
+                {
                     return HidppPacket::from_hid_bytes(raw);
                 }
                 if raw.len() < 3 {
@@ -271,7 +275,9 @@ impl BleGattFraming {
             }
             Self::BareFap18 => {
                 if raw.len() < 2 {
-                    return Err(HidppError::MalformedPacket("bare BLE frame < 2 bytes".into()));
+                    return Err(HidppError::MalformedPacket(
+                        "bare BLE frame < 2 bytes".into(),
+                    ));
                 }
                 let mut payload = vec![0u8; 16];
                 let avail = (raw.len() - 2).min(16);
@@ -356,6 +362,7 @@ pub struct FeatureCache {
     by_feature_id: HashMap<u16, u8>,
     by_feature_index: HashMap<u8, u16>,
     next_sw_id: u8,
+    pub(super) lighting_effects: Vec<Vec<u16>>,
 }
 
 impl FeatureCache {
@@ -370,6 +377,7 @@ impl FeatureCache {
             by_feature_id,
             by_feature_index,
             next_sw_id: 0x09,
+            lighting_effects: Vec::new(),
         }
     }
 
@@ -454,7 +462,9 @@ mod tests {
         let wire = BleGattFraming::NoReportId19.encode(&pkt);
         assert_eq!(wire.len(), 19);
         assert_eq!(&wire[0..6], &[0xFF, 0x00, 0x1A, 0x00, 0x00, 0x5A]);
-        let decoded = BleGattFraming::NoReportId19.decode(&wire).expect("decode ble 19");
+        let decoded = BleGattFraming::NoReportId19
+            .decode(&wire)
+            .expect("decode ble 19");
         assert_eq!(decoded.device_index, 0xFF);
         assert_eq!(decoded.sub_id, 0x00);
         assert_eq!(decoded.address, 0x1A);

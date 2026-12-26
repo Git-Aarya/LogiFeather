@@ -68,9 +68,6 @@ pub fn play_haptic_waveform(
 ) -> Result<(), HidppError> {
     let idx = resolve_feature(ch, cache, FEAT_HAPTIC)?;
     let wid = waveform.id();
-    // Function 0x04 (`playWaveform(wid)`), with fallback to `0x03` across firmware revisions
-    if fap_call(ch, cache, idx, 0x04, &[wid], DEFAULT_TIMEOUT_MS).is_err() {
-        fap_call(ch, cache, idx, 0x03, &[wid], DEFAULT_TIMEOUT_MS)?;
-    }
+    fap_call(ch, cache, idx, 4, &[wid], 90)?;
     Ok(())
 }

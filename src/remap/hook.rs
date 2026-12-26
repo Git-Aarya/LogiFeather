@@ -1,5 +1,5 @@
 use super::{
-    executor, foreground, Held, LogicalTrigger, RemapAction, Shared, SYNTHETIC_EXTRA_INFO,
+    dispatch, foreground, Held, LogicalTrigger, RemapAction, Shared, Step, SYNTHETIC_EXTRA_INFO,
 };
 use std::{
     cell::RefCell,
@@ -20,7 +20,7 @@ const FOREGROUND: u32 = WM_APP + 3;
 struct Local {
     shared: Arc<Shared>,
     held: BTreeMap<LogicalTrigger, Held>,
-    pending: VecDeque<RemapAction>,
+    pending: VecDeque<Step>,
 }
 thread_local! {static LOCAL:RefCell<Option<Local>>=const{RefCell::new(None)};}
 
@@ -54,33 +54,33 @@ unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         let Some(local) = local.as_mut() else {
             return false;
         };
-        let action = if matches!(msg, WM_MBUTTONDOWN | WM_XBUTTONDOWN) {
+        let step = if matches!(msg, WM_MBUTTONDOWN | WM_XBUTTONDOWN) {
             let Ok(state) = local.shared.state.try_lock() else {
                 return false;
             };
-            let Some(binding) = state.binding(trigger) else {
+            let Some(binding) = state.binding("", trigger) else {
                 return false;
             };
             if binding == RemapAction::Passthrough {
                 return false;
             }
             drop(state);
-            let (held, action) = Held::press(binding);
+            let (held, step) = Held::press((String::new(), trigger), binding);
             local.held.insert(trigger, held);
-            action
+            step
         } else {
             let Some(held) = local.held.remove(&trigger) else {
                 return false;
             };
-            held.release()
+            Some(held.release())
         };
         // Keep process creation, callbacks and input synthesis outside the hook.
-        if let Some(a) = action {
+        if let Some(step) = step {
             if PostThreadMessageW(GetCurrentThreadId(), EXECUTE, WPARAM(0), LPARAM(0)).is_err() {
                 local.held.remove(&trigger);
                 return false;
             }
-            local.pending.push_back(a);
+            local.pending.push_back(step);
         }
         true
     });
@@ -188,10 +188,12 @@ impl Worker {
                             }
                             FOREGROUND => foreground::refresh(&shared, false),
                             EXECUTE => {
-                                let action =
+                                let step =
                                     LOCAL.with(|s| s.borrow_mut().as_mut()?.pending.pop_front());
-                                if let Some(a) = action {
-                                    executor::execute(&shared, &a)
+                                let output =
+                                    step.and_then(|step| shared.state.lock().unwrap().apply(step));
+                                if let Some(output) = output {
+                                    dispatch(&shared, output)
                                 }
                             }
                             _ => {

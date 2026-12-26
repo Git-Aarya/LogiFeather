@@ -1,7 +1,8 @@
 use crate::hid::features::{fap_call, resolve_feature, DEFAULT_TIMEOUT_MS};
 use crate::hid::protocol::{FeatureCache, HidppChannel, HidppError};
 use crate::types::{
-    DpiState, HiResScrollState, ReportRateState, SmartShiftState, ThumbwheelState, WheelMode,
+    DpiStage, DpiState, HiResScrollState, ReportRateState, SensorSettings, SmartShiftState,
+    ThumbwheelState, WheelMode,
 };
 
 pub const FEAT_ADJUSTABLE_DPI: u16 = 0x2201;
@@ -28,31 +29,41 @@ pub fn query_dpi(ch: &mut dyn HidppChannel, cache: &mut FeatureCache) -> Option<
     let mut step_dpi = 50u16;
     let mut explicit_list = Vec::new();
 
-    if let Ok(list_resp) = fap_call(ch, cache, feat_idx, 0x01, &[sensor_idx], DEFAULT_TIMEOUT_MS) {
-        let data = &list_resp.payload[1..];
-        parse_dpi_list_payload(data, &mut min_dpi, &mut max_dpi, &mut step_dpi, &mut explicit_list);
+    if let Ok(list_resp) = fap_call(
+        ch,
+        cache,
+        feat_idx,
+        if extended { 2 } else { 1 },
+        &[sensor_idx],
+        DEFAULT_TIMEOUT_MS,
+    ) {
+        let data = list_resp.payload.get(if extended { 3.. } else { 1.. })?;
+        parse_dpi_list_payload(
+            data,
+            &mut min_dpi,
+            &mut max_dpi,
+            &mut step_dpi,
+            &mut explicit_list,
+        );
     }
 
-    let cur_resp = fap_call(ch, cache, feat_idx, 0x02, &[sensor_idx], DEFAULT_TIMEOUT_MS).ok()?;
-    let (current_dpi, default_dpi) = if extended && cur_resp.payload.len() >= 6 {
-        // Some 0x2202 devices return `[sensor, axis_or_flags, cur_hi, cur_lo, def_hi, def_lo]` or `[sensor, cur_hi, cur_lo, def_hi, def_lo]`
-        let c1 = u16::from_be_bytes([cur_resp.payload[1], cur_resp.payload[2]]);
-        let d1 = u16::from_be_bytes([cur_resp.payload[3], cur_resp.payload[4]]);
-        if (100..=44000).contains(&c1) {
-            (c1, if (100..=44000).contains(&d1) { d1 } else { c1 })
-        } else {
-            let c2 = u16::from_be_bytes([cur_resp.payload[2], cur_resp.payload[3]]);
-            let d2 = u16::from_be_bytes([cur_resp.payload[4], cur_resp.payload[5]]);
-            (c2.max(100), d2.max(100))
-        }
-    } else if cur_resp.payload.len() >= 5 {
+    let cur_resp = fap_call(
+        ch,
+        cache,
+        feat_idx,
+        if extended { 5 } else { 2 },
+        &[sensor_idx],
+        DEFAULT_TIMEOUT_MS,
+    )
+    .ok()?;
+    let (current_dpi, default_dpi) = if cur_resp.payload.len() >= 5 {
         let c = u16::from_be_bytes([cur_resp.payload[1], cur_resp.payload[2]]);
         let d = u16::from_be_bytes([cur_resp.payload[3], cur_resp.payload[4]]);
+        let c = if c == 0 { d } else { c };
         (c, if d >= 100 { d } else { c })
     } else {
         return None;
     };
-
     if current_dpi < min_dpi {
         min_dpi = current_dpi;
     }
@@ -73,7 +84,8 @@ pub fn query_dpi(ch: &mut dyn HidppChannel, cache: &mut FeatureCache) -> Option<
             .enumerate()
             .min_by_key(|(_, &p)| p.abs_diff(current_dpi))
         {
-            if presets[nearest_idx].abs_diff(current_dpi) < step_dpi.max(100) {
+            if presets.len() >= 5 || presets[nearest_idx].abs_diff(current_dpi) < step_dpi.max(100)
+            {
                 presets[nearest_idx] = current_dpi;
             } else {
                 presets.push(current_dpi);
@@ -85,10 +97,7 @@ pub fn query_dpi(ch: &mut dyn HidppChannel, cache: &mut FeatureCache) -> Option<
         }
     }
 
-    let active_stage = presets
-        .iter()
-        .position(|&p| p == current_dpi)
-        .unwrap_or(0);
+    let active_stage = presets.iter().position(|&p| p == current_dpi).unwrap_or(0);
 
     Some(DpiState {
         current_dpi,
@@ -167,24 +176,97 @@ fn build_default_dpi_presets(min_dpi: u16, max_dpi: u16, step: u16) -> Vec<u16> 
     out
 }
 
-pub fn set_dpi(
+fn extended(
     ch: &mut dyn HidppChannel,
     cache: &mut FeatureCache,
-    dpi: u16,
-) -> Result<(), HidppError> {
-    let hi = (dpi >> 8) as u8;
-    let lo = (dpi & 0xFF) as u8;
-    if let Ok(idx) = resolve_feature(ch, cache, FEAT_ADJUSTABLE_DPI) {
-        fap_call(ch, cache, idx, 0x03, &[0x00, hi, lo], DEFAULT_TIMEOUT_MS)?;
-        return Ok(());
-    }
+) -> Result<(u8, u8, Vec<u8>), HidppError> {
     let idx = resolve_feature(ch, cache, FEAT_EXTENDED_DPI)?;
-    if fap_call(ch, cache, idx, 0x03, &[0x00, hi, lo], DEFAULT_TIMEOUT_MS).is_err() {
-        fap_call(ch, cache, idx, 0x03, &[0x00, 0x00, hi, lo], DEFAULT_TIMEOUT_MS)?;
+    let flags = fap_call(ch, cache, idx, 1, &[0], DEFAULT_TIMEOUT_MS)?
+        .payload
+        .get(2)
+        .copied()
+        .unwrap_or(0);
+    let d = fap_call(ch, cache, idx, 5, &[0], DEFAULT_TIMEOUT_MS)?
+        .payload
+        .to_vec();
+    if d.len() < 10 {
+        return Err(HidppError::MalformedPacket("Short DPI report".into()));
+    }
+    Ok((idx, flags, d))
+}
+pub fn query_sensor(ch: &mut dyn HidppChannel, cache: &mut FeatureCache) -> Option<SensorSettings> {
+    let angle_snapping = cache
+        .get_index(0x2230)
+        .and_then(|i| fap_call(ch, cache, i, 0, &[], DEFAULT_TIMEOUT_MS).ok())
+        .and_then(|r| r.payload.first().map(|v| v & 1 != 0));
+    let lift_off_mm = cache
+        .get_index(FEAT_EXTENDED_DPI)
+        .and_then(|_| extended(ch, cache).ok())
+        .and_then(|(_, flags, d)| (flags & 2 != 0 && d[9] < 3).then(|| d[9] + 1));
+    (angle_snapping.is_some() || lift_off_mm.is_some()).then_some(SensorSettings {
+        angle_snapping,
+        lift_off_mm,
+    })
+}
+pub fn set_sensor(
+    ch: &mut dyn HidppChannel,
+    cache: &mut FeatureCache,
+    s: &SensorSettings,
+) -> Result<(), HidppError> {
+    if let Some(level) = s.lift_off_mm {
+        let (idx, flags, d) = extended(ch, cache)?;
+        if flags & 2 == 0 || !(1..=3).contains(&level) {
+            return Err(HidppError::FeatureNotSupported(FEAT_EXTENDED_DPI));
+        }
+        fap_call(
+            ch,
+            cache,
+            idx,
+            6,
+            &[0, d[1], d[2], d[5], d[6], level - 1],
+            DEFAULT_TIMEOUT_MS,
+        )?;
+    }
+    if let Some(on) = s.angle_snapping {
+        let idx = resolve_feature(ch, cache, 0x2230)?;
+        fap_call(ch, cache, idx, 1, &[on as u8], DEFAULT_TIMEOUT_MS)?;
     }
     Ok(())
 }
-
+pub fn set_stage(
+    ch: &mut dyn HidppChannel,
+    cache: &mut FeatureCache,
+    stage: &DpiStage,
+) -> Result<(), HidppError> {
+    let [a, b] = stage.dpi_x.to_be_bytes();
+    if let Some(idx) = stage
+        .dpi_y
+        .is_none()
+        .then(|| resolve_feature(ch, cache, FEAT_ADJUSTABLE_DPI).ok())
+        .flatten()
+    {
+        fap_call(ch, cache, idx, 3, &[0, a, b], DEFAULT_TIMEOUT_MS)?;
+        return Ok(());
+    }
+    let (idx, flags, d) = extended(ch, cache)?;
+    if flags & 1 == 0 && stage.dpi_y.is_some() {
+        return Err(HidppError::FeatureNotSupported(FEAT_EXTENDED_DPI));
+    }
+    let [c, e] = if flags & 1 == 0 {
+        [0, 0]
+    } else {
+        stage.dpi_y.unwrap_or(stage.dpi_x).to_be_bytes()
+    };
+    fap_call(
+        ch,
+        cache,
+        idx,
+        6,
+        &[0, a, b, c, e, if flags & 2 == 0 { 0 } else { d[9] }],
+        DEFAULT_TIMEOUT_MS,
+    )?;
+    Ok(())
+}
 pub fn query_report_rate(
     ch: &mut dyn HidppChannel,
     cache: &mut FeatureCache,
@@ -246,10 +328,7 @@ pub fn set_report_rate(
 ) -> Result<(), HidppError> {
     if let Ok(idx) = resolve_feature(ch, cache, FEAT_EXTENDED_REPORT_RATE) {
         let table = [125u16, 250, 500, 1000, 2000, 4000, 8000];
-        let rate_idx = table
-            .iter()
-            .position(|&h| h == hz)
-            .unwrap_or(3) as u8;
+        let rate_idx = table.iter().position(|&h| h == hz).unwrap_or(3) as u8;
         fap_call(ch, cache, idx, 0x02, &[rate_idx], DEFAULT_TIMEOUT_MS)?;
         return Ok(());
     }
@@ -413,6 +492,12 @@ pub fn set_hires_scroll(
     Ok(())
 }
 
+fn wheel_resolution(bytes: &[u8], offset: usize) -> u16 {
+    bytes
+        .get(offset..offset + 2)
+        .map_or(0, |pair| u16::from_be_bytes([pair[0], pair[1]]))
+}
+
 pub fn query_thumbwheel(
     ch: &mut dyn HidppChannel,
     cache: &mut FeatureCache,
@@ -424,6 +509,8 @@ pub fn query_thumbwheel(
     let diverted = status.payload.first().copied().unwrap_or(0) != 0;
     let flags = status.payload.get(1).copied().unwrap_or(0);
     Some(ThumbwheelState {
+        native_resolution: wheel_resolution(&info.payload, 0),
+        diverted_resolution: wheel_resolution(&info.payload, 2),
         inverted: (flags & 0x01) != 0,
         diverted,
         touch_capable: (caps & 0x02) != 0,
@@ -454,6 +541,14 @@ pub fn set_thumbwheel(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thumbwheel_resolutions_are_big_endian() {
+        let info = [0, 18, 1, 104];
+        assert_eq!(wheel_resolution(&info, 0), 18);
+        assert_eq!(wheel_resolution(&info, 2), 360);
+        assert_eq!(wheel_resolution(&info[..3], 2), 0);
+    }
 
     #[test]
     fn parses_stepped_dpi_range_descriptor() {

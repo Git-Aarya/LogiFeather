@@ -1,5 +1,10 @@
 pub mod actions_ring;
+mod art;
 pub mod canvas;
+mod keys;
+mod studio;
+pub mod system;
 pub mod theme;
 pub mod tray;
+mod widgets;
 pub mod window;

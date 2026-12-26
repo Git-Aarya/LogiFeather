@@ -1,8 +1,8 @@
 use crate::hid::features::{fap_call, resolve_feature, DEFAULT_TIMEOUT_MS};
 use crate::hid::protocol::{FeatureCache, HidppChannel, HidppError};
 use crate::types::{
-    KeyboardFeaturesState, LightingProtocol, LightingState, OnboardMode, OnboardProfileState,
-    RgbEffectKind,
+    DisabledKeysState, KeyboardFeaturesState, LightingProtocol, LightingState, OnboardMode,
+    OnboardProfileState, PerKeyColors, PerKeyLightingState, RgbEffectKind,
 };
 
 pub const FEAT_COLOR_LED_EFFECTS: u16 = 0x8070;
@@ -90,127 +90,129 @@ pub fn set_lighting(
     let p_hi = (period_ms >> 8) as u8;
     let p_lo = (period_ms & 0xFF) as u8;
 
-    // 1. Modern `0x8071` (`RGB_EFFECTS` - e.g. Logitech G515 LIGHTSPEED TKL)
-    if let Ok(idx) = resolve_feature(ch, cache, FEAT_RGB_EFFECTS) {
-        // Claim software control (`func 0x05`: `[0x01, 0x03, 0x05]`) and wake RGB power mode (`func 0x08`: `[0x01, 0x01, 0x00]`)
-        let _ = fap_call(
-            ch,
-            cache,
-            idx,
-            0x05,
-            &[0x01, 0x03, 0x05],
-            DEFAULT_TIMEOUT_MS,
-        );
-        let _ = fap_call(ch, cache, idx, 0x08, &[0x01, 0x01, 0x00], 200);
-
-        let params: [u8; 16] = match effect {
-            RgbEffectKind::Off => [
-                0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,
-                0x00, 0x00,
-            ],
-            RgbEffectKind::Static => [
-                0x00,
-                0x01,
-                scaled_rgb[0],
-                scaled_rgb[1],
-                scaled_rgb[2],
-                0x02,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x01,
-                0x00,
-                0x00,
-                0x00,
-            ],
-            RgbEffectKind::Breathing => [
-                0x00,
-                0x02,
-                scaled_rgb[0],
-                scaled_rgb[1],
-                scaled_rgb[2],
-                p_hi,
-                p_lo,
-                0x00,
-                bright,
-                0x00,
-                0x00,
-                0x00,
-                0x01,
-                0x00,
-                0x00,
-                0x00,
-            ],
-            RgbEffectKind::Cycle => [
-                0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, p_hi, p_lo, bright, 0x00, 0x00, 0x01,
-                0x00, 0x00, 0x00,
-            ],
-            RgbEffectKind::Wave => [
-                0x00, 0x04, 0x00, 0x00, 0x00, 0x00, p_lo, 0x01, bright, p_hi, 0x00, 0x00, 0x01,
-                0x00, 0x00, 0x00,
-            ],
-        };
-        // Apply across primary cluster `0x00` (and cluster `0x01` edge/logo bar if present on G515/G915)
-        fap_call(ch, cache, idx, 0x01, &params, DEFAULT_TIMEOUT_MS)?;
-        let mut cluster1 = params;
-        cluster1[0] = 0x01;
-        let _ = fap_call(ch, cache, idx, 0x01, &cluster1, 180);
-        return Ok(LightingProtocol::RgbEffects8071);
-    }
-
-    // 2. Classic G-Series `0x8070` (`COLOR_LED_EFFECTS` - G Pro Mechanical, G203, G305/G502/G915)
-    if let Ok(idx) = resolve_feature(ch, cache, FEAT_COLOR_LED_EFFECTS) {
-        let zone_count = fap_call(ch, cache, idx, 0x00, &[], DEFAULT_TIMEOUT_MS)
-            .ok()
-            .and_then(|r| r.payload.first().copied())
-            .unwrap_or(2)
-            .clamp(1, 4);
-        let _ = fap_call(ch, cache, idx, 0x08, &[0x01, 0x00, 0x00], 180);
-
-        for zone in 0..zone_count {
-            let params: [u8; 13] = match effect {
-                RgbEffectKind::Off => [zone, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-                RgbEffectKind::Static => [
-                    zone,
-                    0x01,
-                    scaled_rgb[0],
-                    scaled_rgb[1],
-                    scaled_rgb[2],
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                ],
-                RgbEffectKind::Breathing => [
-                    zone,
-                    0x02,
-                    scaled_rgb[0],
-                    scaled_rgb[1],
-                    scaled_rgb[2],
-                    p_hi,
-                    p_lo,
-                    0,
-                    bright,
-                    0,
-                    0,
-                    0,
-                    0,
-                ],
-                RgbEffectKind::Cycle => [zone, 0x03, 0, 0, 0, 0, 0, p_hi, p_lo, bright, 0, 0, 0],
-                RgbEffectKind::Wave => [zone, 0x04, 0, 0, 0, 0, p_lo, 0x01, bright, p_hi, 0, 0, 0],
-            };
-            fap_call(ch, cache, idx, 0x03, &params, DEFAULT_TIMEOUT_MS)?;
+    let rgb_effects = resolve_feature(ch, cache, FEAT_RGB_EFFECTS);
+    let modern = rgb_effects.is_ok();
+    if let Ok(idx) = rgb_effects.or_else(|_| resolve_feature(ch, cache, FEAT_COLOR_LED_EFFECTS)) {
+        // Firmware numbers effects independently for each cluster. Cache the
+        // ordinal-to-effect tables so animation frames need no discovery traffic.
+        if cache.lighting_effects.is_empty() {
+            let info = fap_call(ch, cache, idx, 0, &[255, 255, 0], DEFAULT_TIMEOUT_MS)?;
+            let zones = *info
+                .payload
+                .get(if modern { 2 } else { 0 })
+                .ok_or_else(|| HidppError::MalformedPacket("Missing RGB zones".into()))?;
+            let mut table = vec![];
+            for zone in 0..zones.min(16) {
+                let caps = fap_call(
+                    ch,
+                    cache,
+                    idx,
+                    if modern { 0 } else { 1 },
+                    &[zone, 255, 0],
+                    DEFAULT_TIMEOUT_MS,
+                )?;
+                let count = caps
+                    .payload
+                    .get(if modern { 4 } else { 3 })
+                    .copied()
+                    .unwrap_or(0);
+                let mut ids = vec![];
+                for ordinal in 0..count.min(32) {
+                    let data = fap_call(
+                        ch,
+                        cache,
+                        idx,
+                        if modern { 0 } else { 2 },
+                        &[zone, ordinal, 0],
+                        DEFAULT_TIMEOUT_MS,
+                    )?
+                    .payload;
+                    if data.len() < 4 || data[..2] != [zone, ordinal] {
+                        return Err(HidppError::MalformedPacket(
+                            "Invalid RGB effect descriptor".into(),
+                        ));
+                    }
+                    ids.push(u16::from_be_bytes([data[2], data[3]]));
+                }
+                table.push(ids);
+            }
+            cache.lighting_effects = table;
         }
-        return Ok(LightingProtocol::ColorLedEffects8070);
+        let candidates: &[u16] = match effect {
+            RgbEffectKind::Off => &[0, 1],
+            RgbEffectKind::Static | RgbEffectKind::ScreenSampler | RgbEffectKind::PerKey => &[1],
+            RgbEffectKind::Breathing => &[10, 2],
+            RgbEffectKind::Ripple => &[11, 23],
+            RgbEffectKind::Cycle => &[3],
+            RgbEffectKind::Wave => &[4],
+        };
+        let mut applied = false;
+        for zone in 0..cache.lighting_effects.len() {
+            let ids = &cache.lighting_effects[zone];
+            let Some((id, ordinal)) = candidates
+                .iter()
+                .find_map(|&id| ids.iter().position(|v| *v == id).map(|pos| (id, pos)))
+            else {
+                continue;
+            };
+            if !applied {
+                if modern {
+                    fap_call(ch, cache, idx, 5, &[1, 3, 5], DEFAULT_TIMEOUT_MS)?;
+                    let _ = fap_call(ch, cache, idx, 8, &[1, 1, 0], 200);
+                } else {
+                    let _ = fap_call(ch, cache, idx, 8, &[1, 0, 0], 180);
+                }
+            }
+            let mut packet = [0u8; 16];
+            packet[0] = zone as u8;
+            packet[1] = ordinal as u8;
+            if matches!(id, 1 | 2 | 10 | 11 | 23) && effect != RgbEffectKind::Off {
+                packet[2..5].copy_from_slice(&scaled_rgb);
+            }
+            match id {
+                2 => packet[5] = clamped_speed as u8,
+                3 => packet[7..10].copy_from_slice(&[p_hi, p_lo, bright]),
+                4 => packet[8..10].copy_from_slice(&[p_hi, p_lo]),
+                10 => {
+                    packet[2..5].copy_from_slice(&rgb);
+                    packet[5..7].copy_from_slice(&[p_hi, p_lo]);
+                    packet[8] = bright;
+                }
+                11 => packet[7] = (period_ms / 100) as u8,
+                23 => {
+                    packet[5] = 255;
+                    packet[9] = (period_ms / 100) as u8;
+                }
+                _ => {}
+            }
+            packet[12] = u8::from(modern);
+            fap_call(
+                ch,
+                cache,
+                idx,
+                if modern { 1 } else { 3 },
+                &packet,
+                DEFAULT_TIMEOUT_MS,
+            )?;
+            applied = true;
+        }
+        if !applied {
+            return Err(HidppError::Io(
+                "Lighting effect unavailable on this device".into(),
+            ));
+        }
+        return Ok(if modern {
+            LightingProtocol::RgbEffects8071
+        } else {
+            LightingProtocol::ColorLedEffects8070
+        });
     }
-
+    if matches!(
+        effect,
+        RgbEffectKind::Ripple | RgbEffectKind::PerKey | RgbEffectKind::ScreenSampler
+    ) {
+        return Err(HidppError::FeatureNotSupported(FEAT_RGB_EFFECTS));
+    }
     // 3. MX Backlight2 (`0x1982` - MX Keys / MX Mechanical)
     let idx = resolve_feature(ch, cache, FEAT_BACKLIGHT2)?;
     let enable = if effect == RgbEffectKind::Off || bright == 0 {
@@ -272,26 +274,30 @@ pub fn set_onboard_mode_and_slot(
     slot: u8,
 ) -> Result<(), HidppError> {
     let idx = onboard_index(ch, cache)?;
-    let mode_byte = match mode {
-        OnboardMode::OnboardMemory => 0x01,
-        OnboardMode::SoftwareControl => 0x02,
+    let target = if mode == OnboardMode::OnboardMemory {
+        if cache.get_index(FEAT_ONBOARD_PROFILES) == Some(idx) {
+            Some(super::onboard::sector_for_slot(ch, cache, slot)?)
+        } else {
+            return Err(HidppError::FeatureNotSupported(FEAT_ONBOARD_PROFILES));
+        }
+    } else {
+        None
     };
-    fap_call(ch, cache, idx, 0x01, &[mode_byte], DEFAULT_TIMEOUT_MS)?;
-    if mode == OnboardMode::OnboardMemory {
-        let clamped_slot = slot.max(1);
-        let _ = fap_call(
-            ch,
-            cache,
-            idx,
-            0x03,
-            &[0x00, clamped_slot],
-            DEFAULT_TIMEOUT_MS,
-        );
+    fap_call(
+        ch,
+        cache,
+        idx,
+        1,
+        &[if target.is_some() { 1 } else { 2 }],
+        DEFAULT_TIMEOUT_MS,
+    )?;
+    if let Some(sector) = target {
+        fap_call(ch, cache, idx, 3, &sector.to_be_bytes(), DEFAULT_TIMEOUT_MS)?;
     }
     Ok(())
 }
 
-fn game_masks(
+fn key_masks(
     ch: &mut dyn HidppChannel,
     cache: &mut FeatureCache,
 ) -> Result<(u8, u8, u8), HidppError> {
@@ -303,14 +309,24 @@ fn game_masks(
             .copied()
             .ok_or_else(|| HidppError::MalformedPacket("Missing keyboard mask".into()))
     };
-    // Only change supported GUI and Menu bits, preserving unrelated settings.
-    let supported = read_mask(0)? & (0x10 | 0x08);
+    let supported = read_mask(0)? & 0x1f;
     if supported == 0 {
         return Err(HidppError::FeatureNotSupported(FEAT_KEYBOARD_DISABLE_KEYS));
     }
     Ok((idx, supported, read_mask(1)?))
 }
 
+fn game_masks(
+    ch: &mut dyn HidppChannel,
+    cache: &mut FeatureCache,
+) -> Result<(u8, u8, u8), HidppError> {
+    let (idx, supported, current) = key_masks(ch, cache)?;
+    let game = supported & 0x18;
+    if game == 0 {
+        return Err(HidppError::FeatureNotSupported(FEAT_KEYBOARD_DISABLE_KEYS));
+    }
+    Ok((idx, game, current))
+}
 pub fn query_keyboard_features(
     ch: &mut dyn HidppChannel,
     cache: &mut FeatureCache,
@@ -407,6 +423,201 @@ pub fn set_game_mode(
     Ok(())
 }
 
+const KEY_RGB: u16 = 0x8081;
+// 0x8081 numbers LEDs independently of USB keyboard usages.
+// Exclude logo and vendor zones that cannot be represented by a keyboard usage.
+fn key_zone(usage: u8) -> Option<u8> {
+    match usage {
+        4..=0x67 => Some(usage - 3),
+        0xe0..=0xe7 => Some(usage - 120),
+        _ => None,
+    }
+}
+
+pub fn key_map(ch: &mut dyn HidppChannel, cache: &mut FeatureCache) -> Option<PerKeyLightingState> {
+    let idx = cache.get_index(KEY_RGB)?;
+    let mut bitmap = Vec::new();
+    for page in 0..3 {
+        let r = fap_call(ch, cache, idx, 0, &[0, page], DEFAULT_TIMEOUT_MS).ok()?;
+        bitmap.extend_from_slice(r.payload.get(2..16)?);
+    }
+    let supported_keys: Vec<_> = (4..=0xe7u8)
+        .filter(|&usage| {
+            key_zone(usage).is_some_and(|k| bitmap[k as usize / 8] & (1 << (k % 8)) != 0)
+        })
+        .collect();
+    (!supported_keys.is_empty()).then_some(PerKeyLightingState {
+        supported_keys,
+        colors: None,
+    })
+}
+pub fn paint(
+    ch: &mut dyn HidppChannel,
+    cache: &mut FeatureCache,
+    keys: &[u8],
+    colors: &PerKeyColors,
+    base: [u8; 3],
+    brightness: u8,
+) -> Result<LightingProtocol, HidppError> {
+    if colors.keys().any(|k| !keys.contains(k)) {
+        return Err(HidppError::Io("Unsupported lighting key".into()));
+    }
+    let idx = resolve_feature(ch, cache, KEY_RGB)?;
+    let protocol = set_lighting(ch, cache, RgbEffectKind::Static, base, brightness, 5)?;
+    for batch in keys.chunks(4) {
+        let mut frame = Vec::with_capacity(16);
+        for key in batch {
+            frame.push(
+                key_zone(*key).ok_or_else(|| HidppError::Io("Unknown lighting usage".into()))?,
+            );
+            frame.extend(
+                colors
+                    .get(key)
+                    .unwrap_or(&base)
+                    .map(|x| (x as u16 * brightness.min(100) as u16 / 100) as u8),
+            );
+        }
+        fap_call(ch, cache, idx, 1, &frame, DEFAULT_TIMEOUT_MS)?;
+    }
+    fap_call(ch, cache, idx, 7, &[0], DEFAULT_TIMEOUT_MS)?;
+    Ok(protocol)
+}
+
+fn mask_keys(mask: u8) -> Vec<u8> {
+    [
+        (1, 0x39),
+        (2, 0x53),
+        (4, 0x47),
+        (8, 0x49),
+        (16, 0xe3),
+        (16, 0xe7),
+    ]
+    .into_iter()
+    .filter_map(|(bit, k)| (bit & mask != 0).then_some(k))
+    .collect()
+}
+pub fn disabled_keys(
+    ch: &mut dyn HidppChannel,
+    cache: &mut FeatureCache,
+) -> Option<DisabledKeysState> {
+    if let Some(i) = cache.get_index(FEAT_DISABLE_KEYS) {
+        let max_keys = *fap_call(ch, cache, i, 0, &[], DEFAULT_TIMEOUT_MS)
+            .ok()?
+            .payload
+            .first()?;
+        return Some(DisabledKeysState {
+            max_keys,
+            selectable: None,
+            disabled: vec![],
+        });
+    }
+    cache.get_index(FEAT_KEYBOARD_DISABLE_KEYS)?;
+    let (_, supported, current) = key_masks(ch, cache).ok()?;
+    let keys = mask_keys(supported);
+    Some(DisabledKeysState {
+        max_keys: keys.len() as u8,
+        selectable: Some(keys),
+        disabled: mask_keys(current & supported),
+    })
+}
+pub fn replace_keys(
+    ch: &mut dyn HidppChannel,
+    cache: &mut FeatureCache,
+    keys: &[u8],
+) -> Result<DisabledKeysState, HidppError> {
+    let mut state =
+        disabled_keys(ch, cache).ok_or(HidppError::FeatureNotSupported(FEAT_DISABLE_KEYS))?;
+    let mut keys = keys.to_vec();
+    keys.sort_unstable();
+    keys.dedup();
+    if keys.contains(&0)
+        || keys.len() > state.max_keys as usize
+        || state
+            .selectable
+            .as_ref()
+            .is_some_and(|s| keys.iter().any(|k| !s.contains(k)))
+    {
+        return Err(HidppError::Io("Unsupported disabled key selection".into()));
+    }
+    if let Some(idx) = cache.get_index(FEAT_DISABLE_KEYS) {
+        fap_call(ch, cache, idx, 3, &[], DEFAULT_TIMEOUT_MS)?;
+        for batch in keys.chunks(16) {
+            fap_call(ch, cache, idx, 1, batch, DEFAULT_TIMEOUT_MS)?;
+        }
+        state.disabled = keys;
+    } else {
+        let (idx, supported, current) = key_masks(ch, cache)?;
+        let mask = keys.iter().fold(0, |m, k| {
+            m | match k {
+                0x39 => 1,
+                0x53 => 2,
+                0x47 => 4,
+                0x49 => 8,
+                _ => 16,
+            }
+        });
+        fap_call(
+            ch,
+            cache,
+            idx,
+            2,
+            &[(current & !supported) | mask],
+            DEFAULT_TIMEOUT_MS,
+        )?;
+        state.disabled = mask_keys(mask);
+    }
+    Ok(state)
+}
+
+// Copy only a tiny downsampled frame. No bitmap or desktop handle survives the tick.
+pub fn screen_color() -> Option<[u8; 3]> {
+    use windows::Win32::Graphics::Gdi::*;
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+    unsafe {
+        let dc = GetDC(None);
+        if dc.is_invalid() {
+            return None;
+        }
+        let dst = CreateCompatibleDC(dc);
+        let bmp = CreateCompatibleBitmap(dc, 16, 9);
+        let mut answer = None;
+        if !dst.is_invalid() && !bmp.is_invalid() {
+            let old = SelectObject(dst, bmp);
+            SetStretchBltMode(dst, HALFTONE);
+            if StretchBlt(
+                dst,
+                0,
+                0,
+                16,
+                9,
+                dc,
+                0,
+                0,
+                GetSystemMetrics(SM_CXSCREEN),
+                GetSystemMetrics(SM_CYSCREEN),
+                SRCCOPY,
+            )
+            .as_bool()
+            {
+                let mut sums = [0u32; 3];
+                for y in 0..9 {
+                    for x in 0..16 {
+                        let pixel = GetPixel(dst, x, y).0.to_le_bytes();
+                        for i in 0..3 {
+                            sums[i] += pixel[i] as u32;
+                        }
+                    }
+                }
+                answer = Some(sums.map(|v| (v / 144) as u8));
+            }
+            SelectObject(dst, old);
+        }
+        let _ = DeleteObject(bmp);
+        let _ = DeleteDC(dst);
+        ReleaseDC(None, dc);
+        answer
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -464,6 +675,27 @@ mod tests {
                 );
             }
         }
+    }
+    #[test]
+    fn exact_legacy_mask_preserves_reserved_bits() {
+        let mut ch = Keyboard {
+            supported: 31,
+            disabled: 0x80,
+        };
+        let mut cache = FeatureCache::new(1, (2, 0));
+        cache.insert(FEAT_KEYBOARD_DISABLE_KEYS, 7);
+        let state = replace_keys(&mut ch, &mut cache, &[0x39, 0x49, 0xe7]).unwrap();
+        assert_eq!(ch.disabled, 0x99);
+        assert_eq!(state.disabled, [0x39, 0x49, 0xe3, 0xe7]);
+        assert!(replace_keys(&mut ch, &mut cache, &[0x65]).is_err());
+        assert_eq!(ch.disabled, 0x99);
+    }
+    #[test]
+    fn led_ordinals_are_not_usb_usages() {
+        for (usage, zone) in [(4, 1), (40, 37), (58, 55), (224, 104), (231, 111)] {
+            assert_eq!(key_zone(usage), Some(zone));
+        }
+        assert_eq!(key_zone(254), None);
     }
     #[test]
     fn onboard_v2_fallback() {

@@ -1,10 +1,17 @@
 use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    ops::{Deref, DerefMut},
+};
 
 pub const LOGITECH_VID: u16 = 0x046D;
+pub const MAX_DPI_STAGES: usize = 5;
+pub const MAX_ONBOARD_SLOTS: usize = 5;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TransportType {
+    #[default]
     UsbWired,
     Lightspeed,
     LogiBolt,
@@ -30,7 +37,7 @@ impl TransportType {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeviceKind {
     Mouse,
@@ -40,6 +47,7 @@ pub enum DeviceKind {
     Headset,
     Numpad,
     Receiver,
+    #[default]
     Unknown,
 }
 
@@ -120,6 +128,84 @@ pub struct DpiState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DpiStage {
+    pub dpi_x: u16,
+    /// `None` means the Y axis follows `dpi_x`.
+    pub dpi_y: Option<u16>,
+    pub color_rgb: [u8; 3],
+}
+
+impl Default for DpiStage {
+    fn default() -> Self {
+        Self {
+            dpi_x: 800,
+            dpi_y: None,
+            color_rgb: [0x00, 0x47, 0xFF],
+        }
+    }
+}
+
+/// Up to [`MAX_DPI_STAGES`] stages. All stage fields are 0-based indices into `stages`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DpiProfile {
+    pub active_stage: usize,
+    pub default_stage: usize,
+    /// Stage applied only while a DPI-shift (sniper) button is held.
+    pub shift_stage: Option<usize>,
+    pub stages: Vec<DpiStage>,
+}
+
+impl DpiProfile {
+    pub fn from_presets(presets: &[u16], active_dpi: Option<u16>) -> Self {
+        let stages: Vec<_> = presets
+            .iter()
+            .take(MAX_DPI_STAGES)
+            .map(|&dpi_x| DpiStage {
+                dpi_x,
+                ..Default::default()
+            })
+            .collect();
+        let active_stage = active_dpi
+            .and_then(|dpi| stages.iter().position(|s| s.dpi_x == dpi))
+            .unwrap_or(0);
+        Self {
+            active_stage,
+            default_stage: active_stage,
+            shift_stage: None,
+            stages,
+        }
+    }
+
+    /// Clamps hand-edited or stale indices so every stage lookup stays in range.
+    pub fn normalize(&mut self) {
+        self.stages.truncate(MAX_DPI_STAGES);
+        let last = self.stages.len().saturating_sub(1);
+        self.active_stage = self.active_stage.min(last);
+        self.default_stage = self.default_stage.min(last);
+        self.shift_stage = self.shift_stage.filter(|&s| s < self.stages.len());
+    }
+
+    pub fn active(&self) -> Option<&DpiStage> {
+        self.stages.get(self.active_stage)
+    }
+
+    pub fn presets(&self) -> Vec<u16> {
+        self.stages.iter().map(|s| s.dpi_x).collect()
+    }
+}
+
+/// `None` means unsupported by the device, or left at the firmware value.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SensorSettings {
+    pub angle_snapping: Option<bool>,
+    /// Firmware level rather than a measured height: 1 low, 2 medium, 3 high.
+    pub lift_off_mm: Option<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReportRateState {
     pub current_hz: u16,
     pub supported_hz: Vec<u16>,
@@ -161,6 +247,12 @@ pub struct HiResScrollState {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThumbwheelState {
+    /// Ratchets per revolution in native mode, or zero if unknown.
+    #[serde(default)]
+    pub native_resolution: u16,
+    /// Increments per revolution when diverted, or zero if unknown.
+    #[serde(default)]
+    pub diverted_resolution: u16,
     pub inverted: bool,
     pub diverted: bool,
     pub touch_capable: bool,
@@ -253,17 +345,92 @@ pub struct HapticState {
     pub level: u8,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HapticEvent {
+    RingHover,
+    RingSelect,
+    DpiChange,
+    HostSwitch,
+    SmartShiftToggle,
+    LowBattery,
+}
+
+/// Uses an explicit flag because an absent TOML value would read back as the enabled default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HapticTrigger {
+    pub enabled: bool,
+    pub waveform: HapticWaveform,
+}
+
+impl Default for HapticTrigger {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            waveform: HapticWaveform::SubtleCollision,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HapticTriggerConfig {
+    pub ring_hover: HapticTrigger,
+    pub ring_select: HapticTrigger,
+    pub dpi_change: HapticTrigger,
+    pub host_switch: HapticTrigger,
+    pub smartshift_toggle: HapticTrigger,
+    pub low_battery: HapticTrigger,
+}
+
+impl Default for HapticTriggerConfig {
+    fn default() -> Self {
+        use HapticWaveform::*;
+        let trigger = |enabled, waveform| HapticTrigger { enabled, waveform };
+        Self {
+            ring_hover: trigger(true, SubtleCollision),
+            ring_select: trigger(true, SharpStateChange),
+            dpi_change: trigger(false, SharpCollision),
+            host_switch: trigger(false, Completed),
+            smartshift_toggle: trigger(false, DampStateChange),
+            low_battery: trigger(false, AngryAlert),
+        }
+    }
+}
+
+impl HapticTriggerConfig {
+    /// Waveform to play for `event`, or `None` when that trigger is turned off.
+    pub fn waveform_for(&self, event: HapticEvent) -> Option<HapticWaveform> {
+        let trigger = match event {
+            HapticEvent::RingHover => self.ring_hover,
+            HapticEvent::RingSelect => self.ring_select,
+            HapticEvent::DpiChange => self.dpi_change,
+            HapticEvent::HostSwitch => self.host_switch,
+            HapticEvent::SmartShiftToggle => self.smartshift_toggle,
+            HapticEvent::LowBattery => self.low_battery,
+        };
+        trigger.enabled.then_some(trigger.waveform)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RgbEffectKind {
     Off,
+    #[default]
     Static,
     Breathing,
     Cycle,
     Wave,
+    Ripple,
+    /// Individually painted keys; colors travel in `HardwareCommand::SetPerKeyLighting`.
+    PerKey,
+    /// Host-driven colors sampled from the screen until another effect is set.
+    ScreenSampler,
 }
 
 impl RgbEffectKind {
+    /// Effects that need nothing beyond a color, brightness and speed.
     pub fn all() -> &'static [RgbEffectKind] {
         &[
             Self::Static,
@@ -281,6 +448,9 @@ impl RgbEffectKind {
             Self::Breathing => "Breathing",
             Self::Cycle => "Cycle",
             Self::Wave => "Wave",
+            Self::Ripple => "Ripple",
+            Self::PerKey => "Per-Key",
+            Self::ScreenSampler => "Screen Sampler",
         }
     }
 }
@@ -304,6 +474,67 @@ pub struct LightingState {
     pub software_control: bool,
 }
 
+/// RGB per key, indexed by HID keyboard usage ID.
+///
+/// TOML only allows string keys, so this is stored as `0x04 = "#0047ff"`. Unreadable entries are
+/// skipped so that one typo cannot invalidate the whole configuration file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "BTreeMap<String, String>", into = "BTreeMap<String, String>")]
+pub struct PerKeyColors(pub BTreeMap<u8, [u8; 3]>);
+
+impl Deref for PerKeyColors {
+    type Target = BTreeMap<u8, [u8; 3]>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for PerKeyColors {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl From<PerKeyColors> for BTreeMap<String, String> {
+    fn from(colors: PerKeyColors) -> Self {
+        colors
+            .iter()
+            .map(|(key, [r, g, b])| (format!("0x{key:02x}"), format!("#{r:02x}{g:02x}{b:02x}")))
+            .collect()
+    }
+}
+
+impl From<BTreeMap<String, String>> for PerKeyColors {
+    fn from(map: BTreeMap<String, String>) -> Self {
+        let parse = |key: &str, color: &str| {
+            let key = u8::from_str_radix(key.strip_prefix("0x")?, 16).ok()?;
+            let hex = color.strip_prefix('#').filter(|h| h.len() == 6)?;
+            let [_, r, g, b] = u32::from_str_radix(hex, 16).ok()?.to_be_bytes();
+            Some((key, [r, g, b]))
+        };
+        Self(map.iter().filter_map(|(k, c)| parse(k, c)).collect())
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PerKeyLightingState {
+    /// HID usage IDs the firmware can address individually.
+    pub supported_keys: Vec<u8>,
+    /// Colors last written by this process. Firmware cannot report them, so `None` means unknown.
+    pub colors: Option<PerKeyColors>,
+}
+
+/// Keys that Game Mode suppresses in firmware.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DisabledKeysState {
+    /// HID usage IDs that may be disabled; `None` when any usage is accepted.
+    pub selectable: Option<Vec<u8>>,
+    pub max_keys: u8,
+    pub disabled: Vec<u8>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OnboardMode {
@@ -325,6 +556,205 @@ pub struct OnboardProfileState {
     pub mode: OnboardMode,
     pub active_slot: u8,
     pub slot_count: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnboardFunction {
+    TiltLeft,
+    TiltRight,
+    DpiUp,
+    DpiDown,
+    DpiCycle,
+    DpiDefault,
+    DpiShift,
+    ProfileNext,
+    ProfilePrev,
+    ProfileCycle,
+    GShift,
+}
+
+impl OnboardFunction {
+    pub fn all() -> &'static [OnboardFunction] {
+        &[
+            Self::DpiUp,
+            Self::DpiDown,
+            Self::DpiCycle,
+            Self::DpiDefault,
+            Self::DpiShift,
+            Self::GShift,
+            Self::ProfileNext,
+            Self::ProfilePrev,
+            Self::ProfileCycle,
+            Self::TiltLeft,
+            Self::TiltRight,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TiltLeft => "Wheel Tilt Left",
+            Self::TiltRight => "Wheel Tilt Right",
+            Self::DpiUp => "DPI Up",
+            Self::DpiDown => "DPI Down",
+            Self::DpiCycle => "DPI Cycle",
+            Self::DpiDefault => "Default DPI",
+            Self::DpiShift => "DPI Shift",
+            Self::ProfileNext => "Next Profile",
+            Self::ProfilePrev => "Previous Profile",
+            Self::ProfileCycle => "Cycle Profiles",
+            Self::GShift => "G-Shift",
+        }
+    }
+}
+
+/// An assignment the firmware can run on its own, without host software.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum OnboardButtonAction {
+    #[default]
+    Disabled,
+    Mouse {
+        button: MouseButtonKind,
+    },
+    Key {
+        #[serde(default)]
+        modifiers: Vec<KeyMod>,
+        /// HID keyboard usage ID.
+        usage: u8,
+    },
+    Consumer {
+        /// HID consumer-page usage ID.
+        usage: u16,
+    },
+    Function {
+        function: OnboardFunction,
+    },
+    /// Unrecognized entry (such as a stored macro), kept verbatim so rewriting a slot preserves it.
+    Raw {
+        bytes: [u8; 4],
+    },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OnboardButtonSlot {
+    /// 0-based position in the firmware button table.
+    pub button_index: u8,
+    /// Whether this entry belongs to the G-Shift layer.
+    pub gshift: bool,
+    pub action: OnboardButtonAction,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OnboardSlotProfile {
+    /// 1-based, matching `OnboardProfileState::active_slot`.
+    pub slot_index: u8,
+    pub enabled: bool,
+    pub name: String,
+    pub dpi_stages: Vec<u16>,
+    /// 0-based indices into `dpi_stages`.
+    pub default_dpi_idx: u8,
+    pub shift_dpi_idx: Option<u8>,
+    pub report_rate_hz: u16,
+    pub lighting_effect: RgbEffectKind,
+    pub lighting_rgb: [u8; 3],
+    pub lighting_brightness: u8,
+    pub button_mappings: Vec<OnboardButtonSlot>,
+    /// `false` when the slot could only be read, so edits cannot be flashed.
+    pub hardware_writable: bool,
+}
+
+impl Default for OnboardSlotProfile {
+    fn default() -> Self {
+        Self {
+            slot_index: 1,
+            enabled: false,
+            name: String::new(),
+            dpi_stages: Vec::new(),
+            default_dpi_idx: 0,
+            shift_dpi_idx: None,
+            report_rate_hz: 1000,
+            lighting_effect: RgbEffectKind::Static,
+            lighting_rgb: [0x00, 0x47, 0xFF],
+            lighting_brightness: 100,
+            button_mappings: Vec::new(),
+            hardware_writable: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OnboardMemoryState {
+    /// `true` while the host drives the device instead of its stored profiles.
+    pub host_mode: bool,
+    /// 1-based.
+    pub active_slot: u8,
+    pub slots: Vec<OnboardSlotProfile>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiverProtocol {
+    Bolt,
+    Lightspeed,
+    Unifying,
+}
+
+impl ReceiverProtocol {
+    pub fn transport(self) -> TransportType {
+        match self {
+            Self::Bolt => TransportType::LogiBolt,
+            Self::Lightspeed => TransportType::Lightspeed,
+            Self::Unifying => TransportType::Unifying,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PairingStatus {
+    #[default]
+    Idle,
+    Scanning {
+        timeout_secs: u8,
+    },
+    PasskeyRequired {
+        passkey: String,
+    },
+    Paired {
+        device_name: String,
+    },
+    Failed(String),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReceiverSlotInfo {
+    /// 1-based pairing slot, equal to the HID++ device index.
+    pub slot: u8,
+    pub device_name: String,
+    pub kind: DeviceKind,
+    pub wpid: Option<u16>,
+    pub serial: Option<String>,
+    pub online: bool,
+    /// `DeviceSnapshot::id` of the paired device, when it has been discovered.
+    pub device_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReceiverInfo {
+    pub receiver_id: String,
+    pub name: String,
+    pub protocol: ReceiverProtocol,
+    pub max_slots: u8,
+    /// Occupied slots only.
+    pub slots: Vec<ReceiverSlotInfo>,
+    pub can_pair: bool,
+    pub can_unpair: bool,
+    pub pairing_status: PairingStatus,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -353,7 +783,39 @@ pub struct ReprogControlInfo {
     pub diverted: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SilhouetteKind {
+    #[default]
+    Generic,
+    ErgoMouse,
+    CompactMouse,
+    GamingMouse,
+    Trackball,
+    FullKeyboard,
+    TklKeyboard,
+    CompactKeyboard,
+}
+
+/// Clickable control on a device drawing. `x` and `y` are fractions (0.0..=1.0) of its bounds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlHotspot {
+    pub x: f32,
+    pub y: f32,
+    /// `0` when the control has no reprogrammable HID++ control ID.
+    pub cid: u16,
+    pub trigger: LogicalTrigger,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeviceSilhouette {
+    pub kind: SilhouetteKind,
+    pub hotspots: Vec<ControlHotspot>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DeviceSnapshot {
     pub id: String,
     pub name: String,
@@ -382,6 +844,105 @@ pub struct DeviceSnapshot {
     pub keyboard_features: Option<KeyboardFeaturesState>,
     pub host_switch: Option<HostSwitchState>,
     pub controls: Vec<ReprogControlInfo>,
+    pub dpi_profile: Option<DpiProfile>,
+    pub sensor: Option<SensorSettings>,
+    /// Filled after `HardwareCommand::ReadOnboardMemory`; reading flash is too slow for discovery.
+    pub onboard_memory: Option<OnboardMemoryState>,
+    pub per_key_lighting: Option<PerKeyLightingState>,
+    pub disabled_keys: Option<DisabledKeysState>,
+    pub silhouette: Option<DeviceSilhouette>,
+}
+
+impl DeviceSnapshot {
+    /// Shows the result of `command` before the device has confirmed it. Commands for other
+    /// devices and commands whose result cannot be predicted change nothing.
+    pub fn expect(&mut self, command: &HardwareCommand) {
+        use HardwareCommand::*;
+        let own = self.id.as_str();
+        match command {
+            SetDpiProfile { device_id, profile } if device_id == own => {
+                if let (Some(dpi), Some(stage)) = (&mut self.dpi, profile.active()) {
+                    dpi.current_dpi = stage.dpi_x;
+                    dpi.presets = profile.presets();
+                    dpi.active_stage = profile.active_stage;
+                }
+                self.dpi_profile = Some(profile.clone());
+            }
+            SetReportRate { device_id, hz } if device_id == own => {
+                if let Some(rate) = &mut self.report_rate {
+                    rate.current_hz = *hz;
+                }
+            }
+            SetSmartShift { device_id, mode, auto_disengage, threshold } if device_id == own => {
+                if let Some(wheel) = &mut self.smartshift {
+                    wheel.wheel_mode = *mode;
+                    wheel.auto_disengage = *auto_disengage;
+                    wheel.threshold = *threshold;
+                }
+            }
+            SetHiResScroll { device_id, hires_enabled, inverted } if device_id == own => {
+                if let Some(scroll) = &mut self.hires_scroll {
+                    scroll.hires_enabled = *hires_enabled;
+                    scroll.inverted = *inverted;
+                }
+            }
+            SetThumbwheel { device_id, inverted, diverted } if device_id == own => {
+                if let Some(wheel) = &mut self.thumbwheel {
+                    wheel.inverted = *inverted;
+                    wheel.diverted = *diverted;
+                }
+            }
+            SetHaptic { device_id, enabled, level } if device_id == own => {
+                if let Some(haptic) = &mut self.haptic {
+                    haptic.enabled = *enabled;
+                    haptic.level = *level;
+                }
+            }
+            SetLighting { device_id, effect, rgb, brightness, speed } if device_id == own => {
+                if let Some(lighting) = &mut self.lighting {
+                    lighting.effect = *effect;
+                    lighting.rgb = *rgb;
+                    lighting.brightness = *brightness;
+                    lighting.speed = *speed;
+                }
+            }
+            SetPerKeyLighting { device_id, colors, base_rgb, brightness } if device_id == own => {
+                if let Some(lighting) = &mut self.lighting {
+                    lighting.effect = RgbEffectKind::PerKey;
+                    lighting.rgb = *base_rgb;
+                    lighting.brightness = *brightness;
+                }
+                if let Some(keys) = &mut self.per_key_lighting {
+                    keys.colors = Some(colors.clone());
+                }
+            }
+            SetSensorSettings { device_id, settings } if device_id == own => {
+                self.sensor = Some(settings.clone());
+            }
+            SetFnInversion { device_id, inverted } if device_id == own => {
+                if let Some(keyboard) = &mut self.keyboard_features {
+                    keyboard.fn_inverted = Some(*inverted);
+                }
+            }
+            SetGameMode { device_id, enabled } if device_id == own => {
+                if let Some(keyboard) = &mut self.keyboard_features {
+                    keyboard.game_mode_enabled = Some(*enabled);
+                }
+            }
+            SetGameModeDisabledKeys { device_id, keys } if device_id == own => {
+                if let Some(state) = &mut self.disabled_keys {
+                    state.disabled = keys.clone();
+                }
+            }
+            SetOnboardMode { device_id, mode, slot } if device_id == own => {
+                if let Some(onboard) = &mut self.onboard_profiles {
+                    onboard.mode = *mode;
+                    onboard.active_slot = *slot;
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -584,9 +1145,228 @@ pub enum MacroStep {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MouseButtonKind {
+    Left,
+    Right,
+    Middle,
+    Back,
+    Forward,
+}
+
+impl MouseButtonKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Left => "Left Click",
+            Self::Right => "Right Click",
+            Self::Middle => "Middle Click",
+            Self::Back => "Back",
+            Self::Forward => "Forward",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PressKind {
+    #[default]
+    Click,
+    Down,
+    Up,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThumbwheelMode {
+    #[default]
+    HorizontalScroll,
+    Zoom,
+    TabSwitch,
+    Volume,
+    Brightness,
+    BrushSize,
+    /// Runs the `ThumbwheelLeft` / `ThumbwheelRight` bindings.
+    Custom,
+}
+
+impl ThumbwheelMode {
+    pub fn all() -> &'static [ThumbwheelMode] {
+        &[
+            Self::HorizontalScroll,
+            Self::Zoom,
+            Self::TabSwitch,
+            Self::Volume,
+            Self::Brightness,
+            Self::BrushSize,
+            Self::Custom,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::HorizontalScroll => "Horizontal Scroll",
+            Self::Zoom => "Zoom",
+            Self::TabSwitch => "Switch Tabs",
+            Self::Volume => "Volume",
+            Self::Brightness => "Brightness",
+            Self::BrushSize => "Brush Size",
+            Self::Custom => "Custom",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GesturePreset {
+    /// Uses the directions stored in the `RemapAction::Gesture` binding.
+    #[default]
+    Custom,
+    WindowManagement,
+    VirtualDesktops,
+    MediaControls,
+    Navigation,
+    ZoomRotate,
+}
+
+impl GesturePreset {
+    pub fn all() -> &'static [GesturePreset] {
+        &[
+            Self::WindowManagement,
+            Self::VirtualDesktops,
+            Self::MediaControls,
+            Self::Navigation,
+            Self::ZoomRotate,
+            Self::Custom,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Custom => "Custom",
+            Self::WindowManagement => "Window Management",
+            Self::VirtualDesktops => "Virtual Desktops",
+            Self::MediaControls => "Media Controls",
+            Self::Navigation => "Navigation",
+            Self::ZoomRotate => "Zoom & Rotate",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MacroRepeatMode {
+    #[default]
+    Once,
+    RepeatWhileHolding,
+    /// The first press starts repeating and the next press stops it.
+    Toggle,
+    /// Runs `steps` on press and `on_release_steps` on release.
+    Sequence,
+}
+
+impl MacroRepeatMode {
+    pub fn all() -> &'static [MacroRepeatMode] {
+        &[
+            Self::Once,
+            Self::RepeatWhileHolding,
+            Self::Toggle,
+            Self::Sequence,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Once => "No Repeat",
+            Self::RepeatWhileHolding => "Repeat While Holding",
+            Self::Toggle => "Toggle",
+            Self::Sequence => "Sequence",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "step", rename_all = "snake_case")]
+pub enum SmartActionStep {
+    KeyTap {
+        key: String,
+    },
+    KeyDown {
+        key: String,
+    },
+    KeyUp {
+        key: String,
+    },
+    KeyChord {
+        #[serde(default)]
+        modifiers: Vec<KeyMod>,
+        key: String,
+    },
+    MouseButton {
+        button: MouseButtonKind,
+        #[serde(default)]
+        press: PressKind,
+    },
+    /// Wheel notches; positive values scroll right and up.
+    MouseScroll {
+        #[serde(default)]
+        dx: i16,
+        #[serde(default)]
+        dy: i16,
+    },
+    DelayMs {
+        ms: u32,
+    },
+    TextPaste {
+        text: String,
+    },
+    LaunchApp {
+        program: String,
+        #[serde(default)]
+        args: Vec<String>,
+    },
+    OpenUrl {
+        url: String,
+    },
+    Media {
+        action: MediaAction,
+    },
+    System {
+        action: SysAction,
+    },
+    Device {
+        action: DeviceControlAction,
+    },
+    HapticPulse {
+        waveform: HapticWaveform,
+    },
+    SwitchProfile {
+        profile: String,
+    },
+    LightingPreset {
+        effect: RgbEffectKind,
+        rgb: [u8; 3],
+        brightness: u8,
+    },
+}
+
+/// Reusable action list, referenced from bindings through `RemapAction::SmartAction`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SmartAction {
+    pub id: String,
+    pub name: String,
+    pub category: String,
+    pub repeat_mode: MacroRepeatMode,
+    pub steps: Vec<SmartActionStep>,
+    /// Only used by `MacroRepeatMode::Sequence`.
+    pub on_release_steps: Vec<SmartActionStep>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RemapAction {
+    #[default]
     Passthrough,
     Disabled,
     KeyChord {
@@ -623,6 +1403,24 @@ pub enum RemapAction {
         right: Box<RemapAction>,
         #[serde(default = "default_gesture_threshold")]
         threshold_px: i32,
+    },
+    GShiftHold,
+    SmartAction {
+        id: String,
+    },
+    DpiCycleUp,
+    DpiCycleDown,
+    DpiShiftHold,
+    OpenUrl {
+        url: String,
+    },
+    SwitchHost {
+        /// 0-based, like `HostSwitchState::current_host`.
+        host_index: u8,
+    },
+    ToggleGameMode,
+    HapticTest {
+        waveform: HapticWaveform,
     },
 }
 
@@ -666,19 +1464,99 @@ impl RemapAction {
                 format!("Macro \"{preview}\"")
             }
             Self::Gesture { .. } => "4-Way Mouse Gesture".to_string(),
+            Self::GShiftHold => "G-Shift (Hold)".to_string(),
+            Self::SmartAction { id } => format!("Smart Action: {id}"),
+            Self::DpiCycleUp => "DPI Up".to_string(),
+            Self::DpiCycleDown => "DPI Down".to_string(),
+            Self::DpiShiftHold => "DPI Shift (Hold)".to_string(),
+            Self::OpenUrl { url } => format!("Open {url}"),
+            Self::SwitchHost { host_index } => {
+                format!("Switch to Host {}", u16::from(*host_index) + 1)
+            }
+            Self::ToggleGameMode => "Toggle Game Mode".to_string(),
+            Self::HapticTest { waveform } => format!("Haptic: {}", waveform.label()),
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionsRingSlice {
     pub label: String,
     pub subtitle: String,
+    /// Icon name; empty selects one from `action`.
+    #[serde(default)]
+    pub icon: String,
+    /// Ignored while `folder_children` is not empty.
     pub action: RemapAction,
+    /// When not empty, the bubble opens a nested ring with these entries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folder_children: Vec<ActionsRingSlice>,
+}
+
+impl ActionsRingSlice {
+    pub fn is_folder(&self) -> bool {
+        !self.folder_children.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlowEdge {
+    Left,
+    #[default]
+    Right,
+}
+
+/// Device hand-off and clipboard sharing with one other PC on the local network. Off by default.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FlowConfig {
+    pub enabled: bool,
+    pub device_name: String,
+    /// Screen edge that leads to the peer.
+    pub edge: FlowEdge,
+    pub peer_host: String,
+    pub port: u16,
+    /// Secret entered on both PCs to authenticate the link.
+    pub pairing_key: String,
+    pub sync_clipboard: bool,
+    /// 0-based Easy-Switch slot that the peer uses, for moving devices along with the pointer.
+    pub linked_host_slot: Option<u8>,
+}
+
+impl Default for FlowConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            device_name: String::new(),
+            edge: FlowEdge::default(),
+            peer_host: String::new(),
+            port: 47_820,
+            pairing_key: String::new(),
+            sync_clipboard: true,
+            linked_host_slot: None,
+        }
+    }
+}
+
+impl FlowConfig {
+    pub const MIN_PAIRING_KEY_LEN: usize = 12;
+
+    /// Flow must stay off without a real key: the link carries clipboard contents.
+    pub fn is_ready(&self) -> bool {
+        self.enabled
+            && !self.peer_host.trim().is_empty()
+            && self.pairing_key.trim().len() >= Self::MIN_PAIRING_KEY_LEN
+    }
 }
 
 #[derive(Debug, Clone)]
 pub enum HardwareCommand {
+    /// Replace the worker's settings without sending commands to devices.
+    SyncSettings {
+        devices: std::collections::BTreeMap<String, crate::config::SavedDeviceSettings>,
+        poll_interval_secs: u64,
+    },
     RefreshAll,
     PollBatteries,
     SetDpi {
@@ -757,6 +1635,84 @@ pub enum HardwareCommand {
     SyncDivertCids {
         wanted_cids: Vec<u16>,
     },
+    SetDpiProfile {
+        device_id: String,
+        profile: DpiProfile,
+    },
+    /// Moves `delta` stages, wrapping at both ends.
+    StepDpiStage {
+        device_id: Option<String>,
+        delta: i8,
+    },
+    /// Applies `DpiProfile::shift_stage` while held, then restores the active stage. This is
+    /// temporary, so it must not change the snapshot or the saved DPI.
+    SetDpiShift {
+        device_id: Option<String>,
+        held: bool,
+    },
+    SetSensorSettings {
+        device_id: String,
+        settings: SensorSettings,
+    },
+    ReadOnboardMemory {
+        device_id: String,
+    },
+    /// Flashes `profile` into its own `slot_index`.
+    WriteOnboardSlot {
+        device_id: String,
+        profile: OnboardSlotProfile,
+    },
+    SetOnboardSlotEnabled {
+        device_id: String,
+        slot: u8,
+        enabled: bool,
+    },
+    CopyOnboardSlot {
+        device_id: String,
+        from_slot: u8,
+        to_slot: u8,
+    },
+    /// Restores the factory profile of `slot`.
+    ResetOnboardSlot {
+        device_id: String,
+        slot: u8,
+    },
+    SetPerKeyLighting {
+        device_id: String,
+        colors: PerKeyColors,
+        /// Color of every key missing from `colors`.
+        base_rgb: [u8; 3],
+        brightness: u8,
+    },
+    /// Applies one effect to every online device with lighting.
+    SyncLighting {
+        effect: RgbEffectKind,
+        rgb: [u8; 3],
+        brightness: u8,
+        speed: u8,
+    },
+    /// Replaces the set of keys that Game Mode disables (HID usage IDs).
+    SetGameModeDisabledKeys {
+        device_id: String,
+        keys: Vec<u8>,
+    },
+    /// Moves several devices to the same 0-based host slot.
+    SwitchLinkedHosts {
+        device_ids: Vec<String>,
+        host_index: u8,
+    },
+    RefreshReceivers,
+    StartPairing {
+        receiver_id: String,
+        timeout_secs: u8,
+    },
+    CancelPairing {
+        receiver_id: String,
+    },
+    UnpairSlot {
+        receiver_id: String,
+        slot: u8,
+    },
     Shutdown,
 }
 
@@ -777,6 +1733,16 @@ pub enum DeviceEvent {
     ThumbwheelEvent {
         device_id: String,
         rotation: i16,
+    },
+    ReceiversUpdated(Vec<ReceiverInfo>),
+    PairingStatusChanged {
+        receiver_id: String,
+        status: PairingStatus,
+    },
+    /// The user moved a device to another host with its own Easy-Switch key.
+    HostSwitched {
+        device_id: String,
+        host_index: u8,
     },
     StatusBanner(String),
 }

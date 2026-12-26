@@ -1,19 +1,34 @@
+mod brightness;
 mod executor;
 mod foreground;
 mod hook;
+mod presets;
+mod recorder;
+mod smart;
+
+pub(crate) use executor::{key_name, parse_key_name};
+pub use presets::{gesture_preset_action, smart_action_presets};
+pub use recorder::MacroRecorder;
 
 use crate::{
     catalog::cid_to_logical_trigger,
-    config::{trigger_to_key, AppConfig},
-    types::{DeviceSnapshot, HardwareCommand, LightingState, LogicalTrigger, RemapAction},
+    config::{trigger_to_key, AppConfig, AppProfileRule},
+    types::{
+        DeviceKind, DeviceSnapshot, HapticEvent, HardwareCommand, LightingState, LogicalTrigger,
+        RemapAction, SmartAction, ThumbwheelMode, ThumbwheelState,
+    },
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 use windows::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
 
 pub const SYNTHETIC_EXTRA_INFO: usize = 0x4C46_5448;
+
+const WHEEL_NOTCH: i32 = 120;
+const MAX_WHEEL_STEPS: i32 = 10;
 
 #[derive(Debug, Clone)]
 pub enum RemapUiEvent {
@@ -38,26 +53,41 @@ fn cursor() -> (i32, i32) {
     (p.x, p.y)
 }
 
+/// A control on one device. The mouse hook cannot tell devices apart and leaves the ID empty.
+type Source = (String, LogicalTrigger);
+
+/// What the user did with a control, together with the action it had when it was pressed.
+#[derive(Debug)]
+enum Step {
+    Press(Source, RemapAction),
+    Release(Source, RemapAction),
+    /// The chosen direction of a gesture.
+    Tap(RemapAction),
+}
+
 struct Held {
+    source: Source,
     action: RemapAction,
     start: (i32, i32),
     delta: (i32, i32),
 }
 
 impl Held {
-    fn press(action: RemapAction) -> (Self, Option<RemapAction>) {
+    /// Gestures wait for the release, so they return no step yet.
+    fn press(source: Source, action: RemapAction) -> (Self, Option<Step>) {
         let gesture = matches!(action, RemapAction::Gesture { .. });
-        let immediate = (!gesture).then(|| action.clone());
+        let step = (!gesture).then(|| Step::Press(source.clone(), action.clone()));
         (
             Self {
+                source,
                 action,
                 start: if gesture { cursor() } else { (0, 0) },
                 delta: (0, 0),
             },
-            immediate,
+            step,
         )
     }
-    fn release(self) -> Option<RemapAction> {
+    fn release(self) -> Step {
         let RemapAction::Gesture {
             click,
             up,
@@ -67,7 +97,7 @@ impl Held {
             threshold_px,
         } = self.action
         else {
-            return None;
+            return Step::Release(self.source, self.action);
         };
         let (dx, dy) = if self.delta == (0, 0) {
             let (x, y) = cursor();
@@ -78,13 +108,17 @@ impl Held {
         } else {
             self.delta
         };
-        Some(*match direction(dx, dy, threshold_px) {
+        Step::Tap(*match direction(dx, dy, threshold_px) {
             Direction::Click => click,
             Direction::Left => left,
             Direction::Right => right,
             Direction::Up => up,
             Direction::Down => down,
         })
+    }
+    /// Ends the hold without choosing a gesture direction.
+    fn abandon(self) -> Option<Step> {
+        (!matches!(self.action, RemapAction::Gesture { .. })).then(|| self.release())
     }
 }
 
@@ -114,17 +148,97 @@ fn direction(dx: i32, dy: i32, threshold: i32) -> Direction {
     }
 }
 
+/// Devices that actions without an explicit target apply to.
 #[derive(Default)]
 struct Targets {
     dpi: Option<String>,
     lighting: Option<(String, LightingState)>,
+    haptic: Option<String>,
+    game_mode: Option<(String, bool)>,
+    /// The mouse that clicks seen by the mouse hook come from, if only one is connected.
+    only_mouse: Option<String>,
+    /// Devices that can change host.
+    hosts: Vec<String>,
+    wheels: BTreeMap<String, WheelScale>,
+}
+
+/// How far one turn of a thumbwheel goes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct WheelScale {
+    /// Scroll notches while the wheel works by itself.
+    notches: i32,
+    /// Units reported while it is diverted.
+    units: i32,
+}
+
+impl Default for WheelScale {
+    fn default() -> Self {
+        Self {
+            notches: 18,
+            units: 120,
+        }
+    }
+}
+
+impl WheelScale {
+    fn new(wheel: &ThumbwheelState) -> Self {
+        if wheel.native_resolution == 0 || wheel.diverted_resolution == 0 {
+            return Self::default();
+        }
+        Self {
+            notches: wheel.native_resolution.into(),
+            units: wheel.diverted_resolution.into(),
+        }
+    }
+    /// Diverted units that add up to one notch.
+    fn units_per_step(self) -> i32 {
+        ((self.units + self.notches / 2) / self.notches).max(1)
+    }
+    fn scroll(self, rotation: i32) -> i32 {
+        rotation * self.notches * WHEEL_NOTCH / self.units
+    }
+}
+
+impl Targets {
+    fn new(snapshots: &[DeviceSnapshot]) -> Self {
+        let online = || snapshots.iter().filter(|s| s.online);
+        let id = |s: &DeviceSnapshot| s.id.clone();
+        let mut mice =
+            online().filter(|s| matches!(s.kind, DeviceKind::Mouse | DeviceKind::Trackball));
+        Self {
+            dpi: online().find(|s| s.dpi.is_some()).map(id),
+            lighting: online().find_map(|s| Some((id(s), s.lighting.clone()?))),
+            haptic: online()
+                .find(|s| s.haptic.as_ref().is_some_and(|h| h.supported))
+                .map(id),
+            game_mode: online().find_map(|s| {
+                let enabled = s.keyboard_features.as_ref()?.game_mode_enabled?;
+                Some((id(s), enabled))
+            }),
+            only_mouse: mice.next().filter(|_| mice.next().is_none()).map(id),
+            hosts: online()
+                .filter(|s| s.host_switch.is_some())
+                .map(id)
+                .collect(),
+            wheels: online()
+                .filter_map(|s| Some((id(s), WheelScale::new(s.thumbwheel.as_ref()?))))
+                .collect(),
+        }
+    }
 }
 
 #[derive(Default)]
 struct State {
     config: AppConfig,
     exe: Option<String>,
+    /// Profile chosen by a smart action. It applies until another program comes to the front.
+    forced_profile: Option<String>,
     hid: BTreeMap<(String, u16), Held>,
+    /// Controls currently holding each temporary layer; it ends when the last one is released.
+    gshift: BTreeSet<Source>,
+    dpi_shift: BTreeSet<Source>,
+    /// Thumbwheel rotation that does not add up to a whole step yet.
+    wheel_units: i32,
     targets: Targets,
 }
 
@@ -132,25 +246,115 @@ struct State {
 enum Output {
     Action(RemapAction),
     Mouse(LogicalTrigger, bool),
+    SmartDown(Source, String),
+    SmartUp(Source),
+    DpiShift(bool),
+    /// Horizontal scrolling in wheel units.
+    Scroll(i32),
+    Wheel(ThumbwheelMode, i32),
+    Repeat(RemapAction, u32),
 }
 
 impl State {
-    fn reset_buttons(&mut self) {
-        for ((_, id), held) in std::mem::take(&mut self.hid) {
-            if held.action == RemapAction::Passthrough {
-                if let Some(t) = cid_to_logical_trigger(id) {
-                    executor::mouse(t, false);
-                }
+    fn profile(&self) -> Option<&AppProfileRule> {
+        self.forced_profile
+            .as_deref()
+            .and_then(|name| self.config.active_profiles().find(|p| p.name == name))
+            .or_else(|| self.config.matching_app_profile(self.exe.as_deref()?))
+    }
+
+    fn binding(&self, device: &str, trigger: LogicalTrigger) -> Option<RemapAction> {
+        let device = match device {
+            "" => self.targets.only_mouse.as_deref(),
+            id => Some(id),
+        };
+        let profile = self.profile();
+        let gshift = !self.gshift.is_empty();
+        let action = self
+            .config
+            .resolve_binding_in(profile, device, trigger, gshift)?;
+        if let RemapAction::Gesture { threshold_px, .. } = action {
+            let preset = self.config.gesture_preset_in(profile, device);
+            if let Some(expanded) = gesture_preset_action(preset, *threshold_px) {
+                return Some(expanded);
             }
         }
+        Some(action.clone())
     }
-    fn binding(&self, t: LogicalTrigger) -> Option<RemapAction> {
-        self.config.resolve_binding(t, self.exe.as_deref()).cloned()
+
+    fn apply(&mut self, step: Step) -> Option<Output> {
+        match step {
+            Step::Tap(action) => Some(Output::Action(action)),
+            Step::Press(source, action) => match action {
+                RemapAction::Passthrough => Some(Output::Mouse(source.1, true)),
+                RemapAction::GShiftHold => {
+                    self.gshift.insert(source);
+                    None
+                }
+                RemapAction::DpiShiftHold => {
+                    let first = self.dpi_shift.is_empty();
+                    self.dpi_shift.insert(source);
+                    first.then_some(Output::DpiShift(true))
+                }
+                RemapAction::SmartAction { id } => Some(Output::SmartDown(source, id)),
+                action => Some(Output::Action(action)),
+            },
+            Step::Release(source, action) => match action {
+                RemapAction::Passthrough => Some(Output::Mouse(source.1, false)),
+                RemapAction::GShiftHold => {
+                    self.gshift.remove(&source);
+                    None
+                }
+                RemapAction::DpiShiftHold => (self.dpi_shift.remove(&source)
+                    && self.dpi_shift.is_empty())
+                .then_some(Output::DpiShift(false)),
+                RemapAction::SmartAction { .. } => Some(Output::SmartUp(source)),
+                _ => None,
+            },
+        }
     }
+
+    fn abandon(&mut self, keys: Vec<(String, u16)>) -> Vec<Output> {
+        keys.into_iter()
+            .filter_map(|key| {
+                let step = self.hid.remove(&key)?.abandon()?;
+                self.apply(step)
+            })
+            .collect()
+    }
+
+    /// Lets go of everything, for when bindings change or the engine stops.
+    fn reset(&mut self) -> Vec<Output> {
+        let mut outputs = self.abandon(self.hid.keys().cloned().collect());
+        // Controls seen by the mouse hook are tracked on its own thread.
+        self.gshift.clear();
+        if !std::mem::take(&mut self.dpi_shift).is_empty() {
+            outputs.push(Output::DpiShift(false));
+        }
+        self.wheel_units = 0;
+        outputs
+    }
+
+    /// A device that goes away while a button is down never reports the release.
+    fn set_devices(&mut self, snapshots: &[DeviceSnapshot]) -> Vec<Output> {
+        self.targets = Targets::new(snapshots);
+        let connected = |id: &str| snapshots.iter().any(|s| s.online && s.id == id);
+        let lost = self.hid.keys().filter(|(device, _)| !connected(device));
+        self.abandon(lost.cloned().collect())
+    }
+
+    fn linked_hosts(&self) -> Vec<String> {
+        let linked = |id: &&String| {
+            let saved = self.config.devices.get(*id);
+            saved.is_some_and(|d| d.linked_easy_switch)
+        };
+        self.targets.hosts.iter().filter(linked).cloned().collect()
+    }
+
     fn hid_event(&mut self, dev_id: &str, cids: &[u16], raw: Option<(i16, i16)>) -> Vec<Output> {
-        let mut actions = Vec::new();
+        let mut outputs = Vec::new();
         if !self.config.general.enable_remapping {
-            return actions;
+            return outputs;
         }
         // HID++ reports motion separately, with no button list.
         if raw.is_none() || !cids.is_empty() {
@@ -161,14 +365,8 @@ impl State {
                 .cloned()
                 .collect();
             for key in released {
-                let held = self.hid.remove(&key).unwrap();
-                if held.action == RemapAction::Passthrough {
-                    if let Some(t) = cid_to_logical_trigger(key.1) {
-                        actions.push(Output::Mouse(t, false));
-                    }
-                } else if let Some(action) = held.release() {
-                    actions.push(Output::Action(action))
-                }
+                let step = self.hid.remove(&key).unwrap().release();
+                outputs.extend(self.apply(step));
             }
             for &id in cids {
                 let key = (dev_id.to_owned(), id);
@@ -178,16 +376,10 @@ impl State {
                 let Some(t) = cid_to_logical_trigger(id) else {
                     continue;
                 };
-                let action = self.binding(t).unwrap_or(RemapAction::Passthrough);
-                let (held, immediate) = Held::press(action);
+                let action = self.binding(dev_id, t).unwrap_or(RemapAction::Passthrough);
+                let (held, step) = Held::press((dev_id.to_owned(), t), action);
                 self.hid.insert(key, held);
-                if let Some(a) = immediate {
-                    actions.push(if a == RemapAction::Passthrough {
-                        Output::Mouse(t, true)
-                    } else {
-                        Output::Action(a)
-                    })
-                }
+                outputs.extend(step.and_then(|step| self.apply(step)));
             }
         }
         if let Some((x, y)) = raw {
@@ -198,13 +390,96 @@ impl State {
                 }
             }
         }
-        actions
+        outputs
+    }
+
+    /// Only a diverted wheel reports here, so plain scrolling has to be produced as well.
+    fn wheel_event(&mut self, device: &str, rotation: i16) -> Option<Output> {
+        let rotation = i32::from(rotation);
+        if rotation == 0 {
+            return None;
+        }
+        let scale = self.targets.wheels.get(device).copied().unwrap_or_default();
+        let mode = self
+            .config
+            .thumbwheel_mode_in(self.profile(), Some(device))
+            // Older configurations bind the wheel without choosing a mode.
+            .unwrap_or(ThumbwheelMode::Custom);
+        let custom = match mode {
+            ThumbwheelMode::Custom => {
+                let trigger = if rotation < 0 {
+                    LogicalTrigger::ThumbwheelLeft
+                } else {
+                    LogicalTrigger::ThumbwheelRight
+                };
+                self.binding(device, trigger)
+                    .filter(|a| *a != RemapAction::Passthrough)
+            }
+            _ => None,
+        };
+        let scrolls = matches!(
+            mode,
+            ThumbwheelMode::HorizontalScroll | ThumbwheelMode::Custom
+        );
+        if !self.config.general.enable_remapping || scrolls && custom.is_none() {
+            return Some(Output::Scroll(scale.scroll(rotation)));
+        }
+        if self.wheel_units.signum() == -rotation.signum() {
+            self.wheel_units = 0;
+        }
+        self.wheel_units += rotation;
+        let steps = self.wheel_units / scale.units_per_step();
+        self.wheel_units %= scale.units_per_step();
+        let steps = steps.clamp(-MAX_WHEEL_STEPS, MAX_WHEEL_STEPS);
+        (steps != 0).then(|| match custom {
+            Some(action) => Output::Repeat(action, steps.unsigned_abs()),
+            None => Output::Wheel(mode, steps),
+        })
     }
 }
 
 struct Shared {
     state: Mutex<State>,
+    runs: smart::Runs,
     callback: Box<dyn Fn(RemapUiEvent) + Send + Sync>,
+}
+
+impl Shared {
+    fn command(&self, command: HardwareCommand) {
+        (self.callback)(RemapUiEvent::HardwareAction(command))
+    }
+    fn smart_action(&self, id: &str) -> Option<SmartAction> {
+        let saved = self.state.lock().unwrap().config.smart_action(id).cloned();
+        saved.or_else(|| smart_action_presets().into_iter().find(|a| a.id == id))
+    }
+}
+
+/// Must be called without holding the state lock.
+fn dispatch(shared: &Arc<Shared>, output: Output) {
+    match output {
+        Output::Action(action) => executor::execute(shared, &action),
+        Output::Repeat(action, times) => {
+            for _ in 0..times {
+                executor::execute(shared, &action);
+            }
+        }
+        Output::Mouse(trigger, down) => executor::passthrough(shared, trigger, down),
+        Output::SmartDown(source, id) => {
+            if let Some(action) = shared.smart_action(&id) {
+                smart::start(shared, Some(source), action)
+            }
+        }
+        Output::SmartUp(source) => smart::release(shared, source),
+        Output::DpiShift(held) => {
+            shared.command(HardwareCommand::SetDpiShift {
+                device_id: None,
+                held,
+            });
+            executor::haptic(shared, HapticEvent::DpiChange);
+        }
+        Output::Scroll(amount) => executor::send(&executor::scroll_inputs(amount, 0)),
+        Output::Wheel(mode, steps) => executor::thumbwheel(mode, steps),
+    }
 }
 
 pub struct RemapEngine {
@@ -222,6 +497,7 @@ impl RemapEngine {
                 config: initial_config,
                 ..Default::default()
             }),
+            runs: Default::default(),
             callback: Box::new(callback),
         });
         let worker = hook::Worker::start(shared.clone());
@@ -230,12 +506,19 @@ impl RemapEngine {
             worker: Some(worker),
         }
     }
-    pub fn update_config(&self, config: AppConfig) {
-        {
-            let mut state = self.shared.state.lock().unwrap();
-            state.config = config;
-            state.reset_buttons();
+    /// Runs `change` on the state, then acts on the result once the lock is free again.
+    fn update<I: IntoIterator<Item = Output>>(&self, change: impl FnOnce(&mut State) -> I) {
+        let outputs = change(&mut self.shared.state.lock().unwrap());
+        for output in outputs {
+            dispatch(&self.shared, output);
         }
+    }
+    pub fn update_config(&self, config: AppConfig) {
+        self.update(|state| {
+            state.config = config;
+            state.reset()
+        });
+        self.shared.runs.cancel_all();
         if let Some(w) = &self.worker {
             w.refresh()
         }
@@ -244,11 +527,7 @@ impl RemapEngine {
         self.shared.state.lock().unwrap().exe.clone()
     }
     pub fn update_snapshots(&self, snapshots: &[DeviceSnapshot]) {
-        let online = || snapshots.iter().filter(|s| s.online);
-        self.shared.state.lock().unwrap().targets = Targets {
-            dpi: online().find(|s| s.dpi.is_some()).map(|s| s.id.clone()),
-            lighting: online().find_map(|s| s.lighting.clone().map(|l| (s.id.clone(), l))),
-        };
+        self.update(|state| state.set_devices(snapshots))
     }
     pub fn execute_action(&self, action: &RemapAction) {
         executor::execute(&self.shared, action)
@@ -259,59 +538,60 @@ impl RemapEngine {
         pressed_cids: &[u16],
         raw_xy: Option<(i16, i16)>,
     ) {
-        let actions = self
-            .shared
-            .state
-            .lock()
-            .unwrap()
-            .hid_event(device_id, pressed_cids, raw_xy);
-        for action in actions {
-            match action {
-                Output::Action(a) => self.execute_action(&a),
-                Output::Mouse(t, down) => executor::mouse(t, down),
-            }
-        }
+        self.update(|state| state.hid_event(device_id, pressed_cids, raw_xy))
     }
-    pub fn handle_thumbwheel_event(&self, rotation: i16) {
-        let trigger = match rotation.cmp(&0) {
-            std::cmp::Ordering::Equal => return,
-            std::cmp::Ordering::Less => LogicalTrigger::ThumbwheelLeft,
-            std::cmp::Ordering::Greater => LogicalTrigger::ThumbwheelRight,
-        };
-        let a = self.shared.state.lock().unwrap().binding(trigger);
-        if let Some(a) = a {
-            self.execute_action(&a)
-        }
+    pub fn handle_thumbwheel_event(&self, device_id: &str, rotation: i16) {
+        self.update(|state| state.wheel_event(device_id, rotation))
+    }
+    /// Plays the feedback that the user configured for `event`.
+    pub fn haptic(&self, event: HapticEvent) {
+        executor::haptic(&self.shared, event)
+    }
+    /// Moves the linked devices, or the default device when none are linked, to a 0-based host.
+    pub fn switch_host(&self, host_index: u8) {
+        executor::switch_host(&self.shared, host_index)
+    }
+    /// Connected devices that change host together.
+    pub fn linked_hosts(&self) -> Vec<String> {
+        self.shared.state.lock().unwrap().linked_hosts()
     }
     pub fn required_divert_cids(config: &AppConfig, snapshots: &[DeviceSnapshot]) -> Vec<u16> {
-        if !config.general.enable_remapping {
-            return vec![];
-        }
+        let needed = |s: &DeviceSnapshot, cid| {
+            cid_to_logical_trigger(cid).is_some_and(|t| is_bound(config, &s.id, t))
+        };
         snapshots
             .iter()
-            .flat_map(|s| &s.controls)
-            .filter(|c| c.divertable)
-            .filter_map(|c| {
-                let key = trigger_to_key(cid_to_logical_trigger(c.cid)?);
-                let active =
-                    |a: Option<&RemapAction>| !matches!(a, None | Some(RemapAction::Passthrough));
-                (active(config.global_bindings.get(&key))
-                    || config.general.enable_per_app_profiles
-                        && config
-                            .app_profiles
-                            .iter()
-                            .any(|p| p.enabled && active(p.bindings.get(&key))))
-                .then_some(c.cid)
-            })
+            .flat_map(|s| s.controls.iter().map(move |c| (s, c)))
+            .filter(|(s, c)| c.divertable && needed(s, c.cid))
+            .map(|(_, c)| c.cid)
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect()
     }
+    /// Whether the thumbwheel has to report to this program instead of scrolling by itself.
+    pub fn wants_thumbwheel_divert(config: &AppConfig, device_id: &str) -> bool {
+        let device_mode = config
+            .devices
+            .get(device_id)
+            .and_then(|d| d.thumbwheel_mode);
+        config.general.enable_remapping
+            && (config
+                .active_profiles()
+                .map(|p| p.thumbwheel_mode)
+                .chain([device_mode])
+                .flatten()
+                .any(|m| !matches!(m, ThumbwheelMode::HorizontalScroll | ThumbwheelMode::Custom))
+                || is_bound(config, device_id, LogicalTrigger::ThumbwheelLeft)
+                || is_bound(config, device_id, LogicalTrigger::ThumbwheelRight))
+    }
     pub fn shutdown(&mut self) {
-        self.shared.state.lock().unwrap().reset_buttons();
-        if let Some(w) = self.worker.take() {
-            w.stop()
-        }
+        let Some(worker) = self.worker.take() else {
+            return;
+        };
+        worker.stop();
+        self.update(State::reset);
+        self.shared.runs.cancel_all();
+        self.shared.runs.wait_until_idle(Duration::from_millis(500));
     }
 }
 impl Drop for RemapEngine {
@@ -320,10 +600,20 @@ impl Drop for RemapEngine {
     }
 }
 
+fn is_bound(config: &AppConfig, device_id: &str, trigger: LogicalTrigger) -> bool {
+    let key = trigger_to_key(trigger);
+    config
+        .active_binding_layers(Some(device_id))
+        .any(|layer| !matches!(layer.get(&key), None | Some(RemapAction::Passthrough)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{ReprogControlInfo, SysAction};
+    use crate::config::SavedDeviceSettings;
+    use crate::types::{
+        GesturePreset, HapticState, HostSwitchState, MediaAction, ReprogControlInfo, SysAction,
+    };
     #[test]
     fn worker_processes_updates_and_stops_without_hooks() {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -442,7 +732,269 @@ mod tests {
         assert_eq!(ids(&c), [0x53, 0xc3]);
         c.general.enable_per_app_profiles = false;
         assert_eq!(ids(&c), [0xc3]);
+        // G-Shift and per-device assignments count, but only for the device they belong to.
+        c.global_gshift_bindings
+            .insert("mouse_middle".into(), RemapAction::Disabled);
+        for (id, key) in [("test", "mouse_back"), ("other", "smartshift_button")] {
+            let mut device = SavedDeviceSettings::default();
+            device.bindings.insert(key.into(), RemapAction::Disabled);
+            c.devices.insert(id.into(), device);
+        }
+        assert_eq!(ids(&c), [0x52, 0x53, 0xc3]);
         c.general.enable_remapping = false;
         assert!(ids(&c).is_empty());
+    }
+
+    fn online(id: &str, kind: DeviceKind) -> DeviceSnapshot {
+        DeviceSnapshot {
+            id: id.into(),
+            kind,
+            online: true,
+            ..Default::default()
+        }
+    }
+    const COPY: RemapAction = RemapAction::System {
+        action: SysAction::Copy,
+    };
+
+    #[test]
+    fn gshift_spans_devices_and_counts_holders() {
+        let mut s = State::default();
+        for t in [LogicalTrigger::GKey(1), LogicalTrigger::ActionButton] {
+            s.config.set_global_binding(t, RemapAction::GShiftHold);
+        }
+        s.config
+            .global_gshift_bindings
+            .insert("mouse_back".into(), COPY);
+        let back = |s: &mut State| {
+            let pressed = s.hid_event("mouse", &[0x53], None);
+            s.hid_event("mouse", &[], None);
+            pressed
+        };
+        let normal = [Output::Mouse(LogicalTrigger::MouseBack, true)];
+        let shifted = [Output::Action(COPY)];
+        assert_eq!(back(&mut s), normal);
+        // Held on the keyboard and on another mouse at once.
+        assert!(s.hid_event("kb", &[0x6e], None).is_empty());
+        assert_eq!(back(&mut s), shifted);
+        s.hid_event("mouse2", &[0xd7], None);
+        s.hid_event("kb", &[], None);
+        assert_eq!(back(&mut s), shifted);
+        s.hid_event("mouse2", &[], None);
+        assert_eq!(back(&mut s), normal);
+        // A control without a G-Shift assignment keeps its own action.
+        s.hid_event("kb", &[0x6e], None);
+        assert_eq!(
+            s.hid_event("mouse", &[0x1a0], None),
+            [Output::Action(RemapAction::OpenActionsRing)]
+        );
+        // Losing the keyboard ends the shift.
+        s.set_devices(&[online("mouse", DeviceKind::Mouse)]);
+        assert_eq!(back(&mut s), normal);
+    }
+
+    #[test]
+    fn release_uses_the_action_from_the_press() {
+        let mut s = State::default();
+        s.config
+            .set_global_binding(LogicalTrigger::GKey(1), RemapAction::GShiftHold);
+        s.config
+            .global_gshift_bindings
+            .insert("mouse_back".into(), COPY);
+        let t = LogicalTrigger::MouseBack;
+        assert_eq!(
+            s.hid_event("mouse", &[0x53], None),
+            [Output::Mouse(t, true)]
+        );
+        s.hid_event("kb", &[0x6e], None);
+        // Otherwise the button would stay down.
+        assert_eq!(s.hid_event("mouse", &[], None), [Output::Mouse(t, false)]);
+    }
+
+    #[test]
+    fn dpi_shift_restores_when_the_last_holder_lets_go() {
+        let mut s = State::default();
+        for t in [LogicalTrigger::ActionButton, LogicalTrigger::MouseBack] {
+            s.config.set_global_binding(t, RemapAction::DpiShiftHold);
+        }
+        assert_eq!(s.hid_event("m", &[0xd7], None), [Output::DpiShift(true)]);
+        assert!(s.hid_event("m", &[0xd7, 0x53], None).is_empty());
+        assert!(s.hid_event("m", &[0x53], None).is_empty());
+        assert_eq!(s.hid_event("m", &[], None), [Output::DpiShift(false)]);
+        // Changing the configuration or losing the mouse must not leave the slow stage active.
+        s.hid_event("m", &[0xd7], None);
+        assert_eq!(s.reset(), [Output::DpiShift(false)]);
+        assert!(s.reset().is_empty());
+        s.hid_event("m", &[0xd7], None);
+        assert_eq!(s.set_devices(&[]), [Output::DpiShift(false)]);
+    }
+
+    #[test]
+    fn shutdown_restores_the_dpi() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut config = AppConfig::default();
+        config.general.enable_per_app_profiles = false;
+        config.set_global_binding(LogicalTrigger::ActionButton, RemapAction::DpiShiftHold);
+        let mut engine = RemapEngine::start(config, move |event| {
+            if let RemapUiEvent::HardwareAction(HardwareCommand::SetDpiShift { held, .. }) = event {
+                let _ = tx.send(held);
+            }
+        });
+        engine.handle_diverted_hidpp_event("m", &[0xd7], None);
+        assert_eq!(rx.try_recv(), Ok(true));
+        engine.shutdown();
+        assert_eq!(rx.try_recv(), Ok(false));
+    }
+
+    #[test]
+    fn gesture_preset_replaces_directions() {
+        let mut s = State::default();
+        let device = SavedDeviceSettings {
+            gesture_preset: Some(GesturePreset::MediaControls),
+            ..Default::default()
+        };
+        s.config.devices.insert("m".into(), device);
+        let swipe_up = |s: &mut State, device| {
+            s.hid_event(device, &[0xc3], None);
+            s.hid_event(device, &[], Some((0, -60)));
+            s.hid_event(device, &[], None)
+        };
+        assert_eq!(
+            swipe_up(&mut s, "m"),
+            [Output::Action(RemapAction::Media {
+                action: MediaAction::VolumeUp
+            })]
+        );
+        assert_eq!(
+            swipe_up(&mut s, "other"),
+            [Output::Action(RemapAction::System {
+                action: SysAction::MaximizeWindow
+            })]
+        );
+    }
+
+    #[test]
+    fn thumbwheel_follows_mode_and_profile() {
+        let mut s = State::default();
+        let wants = |s: &State| RemapEngine::wants_thumbwheel_divert(&s.config, "m");
+        assert!(!wants(&s));
+        assert_eq!(s.wheel_event("m", 2), Some(Output::Scroll(36)));
+        let device = SavedDeviceSettings {
+            thumbwheel_mode: Some(ThumbwheelMode::Zoom),
+            ..Default::default()
+        };
+        s.config.devices.insert("m".into(), device);
+        assert!(wants(&s));
+        assert_eq!(s.wheel_event("m", 4), None);
+        assert_eq!(
+            s.wheel_event("m", 4),
+            Some(Output::Wheel(ThumbwheelMode::Zoom, 1))
+        );
+        // Turning back starts a new step instead of using up the old remainder.
+        assert_eq!(
+            s.wheel_event("m", -7),
+            Some(Output::Wheel(ThumbwheelMode::Zoom, -1))
+        );
+        s.config.app_profiles[0].enabled = true;
+        s.config.app_profiles[0].thumbwheel_mode = Some(ThumbwheelMode::Custom);
+        s.exe = Some("Code.exe".into());
+        assert_eq!(s.wheel_event("m", 1), Some(Output::Scroll(18)));
+        s.config.app_profiles[0]
+            .gshift_bindings
+            .insert("thumbwheel_right".into(), COPY);
+        assert_eq!(s.wheel_event("m", 14), Some(Output::Scroll(252)));
+        s.gshift.insert(("kb".into(), LogicalTrigger::GKey(1)));
+        assert_eq!(s.wheel_event("m", 14), Some(Output::Repeat(COPY, 2)));
+        s.config.general.enable_remapping = false;
+        assert!(!wants(&s));
+        assert_eq!(s.wheel_event("m", 1), Some(Output::Scroll(18)));
+    }
+
+    #[test]
+    fn thumbwheel_uses_the_resolution_of_the_device() {
+        let wheel = |native_resolution, diverted_resolution| DeviceSnapshot {
+            thumbwheel: Some(ThumbwheelState {
+                native_resolution,
+                diverted_resolution,
+                inverted: false,
+                diverted: true,
+                touch_capable: false,
+                proxy_capable: false,
+            }),
+            ..online("m", DeviceKind::Mouse)
+        };
+        let mut s = State::default();
+        // One turn is 20 notches or 40 units, so one unit is half a notch.
+        s.set_devices(&[wheel(20, 40)]);
+        assert_eq!(s.wheel_event("m", 1), Some(Output::Scroll(60)));
+        let device = SavedDeviceSettings {
+            thumbwheel_mode: Some(ThumbwheelMode::Volume),
+            ..Default::default()
+        };
+        s.config.devices.insert("m".into(), device);
+        assert_eq!(s.wheel_event("m", 1), None);
+        assert_eq!(
+            s.wheel_event("m", 1),
+            Some(Output::Wheel(ThumbwheelMode::Volume, 1))
+        );
+        // Unknown resolutions fall back to those of the MX Master.
+        s.set_devices(&[wheel(0, 40)]);
+        assert_eq!(s.targets.wheels["m"], WheelScale::default());
+    }
+
+    #[test]
+    fn targets_and_links() {
+        let host = |id: &str, kind| DeviceSnapshot {
+            host_switch: Some(HostSwitchState {
+                num_hosts: 3,
+                current_host: 0,
+                host_names: vec![],
+            }),
+            haptic: Some(HapticState {
+                supported: kind == DeviceKind::Mouse,
+                enabled: true,
+                level: 50,
+            }),
+            ..online(id, kind)
+        };
+        let mut s = State::default();
+        let mut devices = vec![
+            host("kb", DeviceKind::Keyboard),
+            host("m", DeviceKind::Mouse),
+        ];
+        for id in ["kb", "m", "away"] {
+            let device = SavedDeviceSettings {
+                linked_easy_switch: true,
+                ..Default::default()
+            };
+            s.config.devices.insert(id.into(), device);
+        }
+        s.set_devices(&devices);
+        assert_eq!(s.linked_hosts(), ["kb", "m"]);
+        assert_eq!(s.targets.haptic.as_deref(), Some("m"));
+        assert_eq!(s.targets.only_mouse.as_deref(), Some("m"));
+        // Clicks from the mouse hook use the assignments of the only mouse.
+        let device = s.config.devices.get_mut("m").unwrap();
+        device.bindings.insert("mouse_back".into(), COPY);
+        assert_eq!(s.binding("", LogicalTrigger::MouseBack), Some(COPY));
+        devices.push(online("m2", DeviceKind::Mouse));
+        s.set_devices(&devices);
+        assert_eq!(
+            s.binding("", LogicalTrigger::MouseBack),
+            Some(RemapAction::Passthrough)
+        );
+    }
+
+    #[test]
+    fn forced_profile_applies_without_its_program() {
+        let mut s = State {
+            exe: Some("other.exe".into()),
+            forced_profile: Some("Code Editors".into()),
+            ..Default::default()
+        };
+        // Disabled profiles cannot be forced: their controls are not diverted.
+        assert!(s.profile().is_none());
+        s.config.app_profiles[0].enabled = true;
+        assert_eq!(s.profile().unwrap().name, "Code Editors");
     }
 }

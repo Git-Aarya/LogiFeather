@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::ffi::c_void;
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{COLORREF, HWND, POINT};
+use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Gdi::{
     CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
     DIB_RGB_COLORS, HBITMAP,
@@ -19,7 +19,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::AppConfig;
-use crate::types::{DeviceSnapshot, HardwareCommand, RgbEffectKind, WheelMode};
+use crate::types::{
+    DeviceSnapshot, DpiProfile, HardwareCommand, OnboardMode, RgbEffectKind, WheelMode,
+};
 use crate::ui::canvas::point_in_polygon;
 use crate::ui::theme::{
     FEATHER_LOWER_VANE, FEATHER_QUILL_STEM, FEATHER_UPPER_VANE, FEATHER_VIEWBOX,
@@ -32,12 +34,10 @@ const TRAY_ICON_UID: u32 = 1;
 pub enum TrayMenuAction {
     ToggleWindow,
     OpenActionsRing,
+    /// Runs on the device without being remembered.
     Hardware(HardwareCommand),
-    SaveLighting {
-        device_id: String,
-        effect: RgbEffectKind,
-        rgb: [u8; 3],
-    },
+    /// Runs on the device and is stored in its saved settings.
+    SaveHardware(String, HardwareCommand),
     ToggleRemapping,
     ToggleStartWithWindows,
     OpenConfigFile,
@@ -65,7 +65,8 @@ impl SystemTray {
         tray
     }
 
-    pub fn update(&mut self, snapshots: &[DeviceSnapshot], config: &AppConfig) {
+    /// Shows the current state. Returns whether the battery of a device has just become low.
+    pub fn update(&mut self, snapshots: &[DeviceSnapshot], config: &AppConfig) -> bool {
         let new_icon = render_feather_tray_icon(snapshots);
         let old_icon = self.current_icon;
         self.current_icon = new_icon;
@@ -76,25 +77,23 @@ impl SystemTray {
             }
         }
 
-        // Check low-battery notification threshold across online wireless devices
-        if config.general.low_battery_notifications {
-            let threshold = config.general.low_battery_threshold;
-            for dev in snapshots {
-                if !dev.online {
-                    continue;
-                }
-                let Some(bat) = &dev.battery else {
-                    continue;
-                };
-                if bat.charging.is_charging() || bat.percentage > threshold.saturating_add(5) {
-                    self.low_battery_alerted.remove(&dev.id);
-                    continue;
-                }
-                if bat.percentage <= threshold && self.low_battery_alerted.insert(dev.id.clone()) {
-                    self.show_low_battery_toast(&dev.name, bat.percentage);
+        let threshold = config.general.low_battery_threshold;
+        let mut newly_low = false;
+        for dev in snapshots.iter().filter(|d| d.online) {
+            let Some(battery) = &dev.battery else {
+                continue;
+            };
+            let level = battery.percentage;
+            if battery.charging.is_charging() || level > threshold.saturating_add(5) {
+                self.low_battery_alerted.remove(&dev.id);
+            } else if level <= threshold && self.low_battery_alerted.insert(dev.id.clone()) {
+                newly_low = true;
+                if config.general.low_battery_notifications {
+                    self.show_low_battery_toast(&dev.name, level);
                 }
             }
         }
+        newly_low
     }
 
     fn add_or_update(&mut self, snapshots: &[DeviceSnapshot]) {
@@ -134,22 +133,43 @@ impl SystemTray {
             ..Default::default()
         };
         let title = format!("Low Battery — {device_name}");
-        let body = format!("{device_name} is at {pct}% battery. Connect USB-C or replace battery soon.");
+        let body = format!("{device_name} is at {pct}% battery. Charge it or replace the battery soon.");
         copy_wide_fixed(&title, &mut nid.szInfoTitle);
         copy_wide_fixed(&body, &mut nid.szInfo);
         unsafe {
             let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
         }
     }
+}
 
-    pub fn show_context_menu(
-        &self,
-        snapshots: &[DeviceSnapshot],
-        config: &AppConfig,
-        startup_registered: bool,
-    ) -> Option<TrayMenuAction> {
-        show_tray_context_menu(self.hwnd, snapshots, config, startup_registered)
+/// The menu label, whether it is ticked, and the command of every pointer speed of a device.
+fn dpi_items(device: &DeviceSnapshot) -> Vec<(String, bool, HardwareCommand)> {
+    let device_id = &device.id;
+    let label = |dpi: u16| format!("   DPI: {dpi}");
+    if let Some(profile) = &device.dpi_profile {
+        let command = |active_stage| HardwareCommand::SetDpiProfile {
+            device_id: device_id.clone(),
+            profile: DpiProfile {
+                active_stage,
+                ..profile.clone()
+            },
+        };
+        let stages = profile.stages.iter().enumerate();
+        return stages
+            .map(|(i, stage)| (label(stage.dpi_x), i == profile.active_stage, command(i)))
+            .collect();
     }
+    let Some(state) = &device.dpi else {
+        return Vec::new();
+    };
+    let command = |dpi| HardwareCommand::SetDpi {
+        device_id: device_id.clone(),
+        dpi,
+    };
+    let presets = state.presets.iter();
+    presets
+        .map(|&dpi| (label(dpi), dpi == state.current_dpi, command(dpi)))
+        .collect()
 }
 
 pub fn show_tray_context_menu(
@@ -179,7 +199,7 @@ pub fn show_tray_context_menu(
 
             let open_id = push_item(
                 MF_STRING,
-                "Open LogiFeather Control Deck",
+                "Open LogiFeather",
                 Some(TrayMenuAction::ToggleWindow),
             );
             let _ = SetMenuDefaultItem(menu, open_id as u32, 0);
@@ -210,22 +230,14 @@ pub fn show_tray_context_menu(
                     push_item(MF_STRING | MF_DISABLED | MF_GRAYED, &header, None);
 
                     if dev.online {
-                        if let Some(dpi) = &dev.dpi {
-                            for &stage_dpi in &dpi.presets {
-                                let flag = if stage_dpi == dpi.current_dpi {
-                                    MF_STRING | MF_CHECKED
-                                } else {
-                                    MF_STRING | MF_UNCHECKED
-                                };
-                                push_item(
-                                    flag,
-                                    &format!("   DPI: {stage_dpi}"),
-                                    Some(TrayMenuAction::Hardware(HardwareCommand::SetDpi {
-                                        device_id: dev.id.clone(),
-                                        dpi: stage_dpi,
-                                    })),
-                                );
-                            }
+                        for (label, current, command) in dpi_items(dev) {
+                            let flag = if current {
+                                MF_STRING | MF_CHECKED
+                            } else {
+                                MF_STRING | MF_UNCHECKED
+                            };
+                            let save = TrayMenuAction::SaveHardware(dev.id.clone(), command);
+                            push_item(flag, &label, Some(save));
                         }
 
                         if let Some(ss) = &dev.smartshift {
@@ -240,42 +252,56 @@ pub fn show_tray_context_menu(
                                     ss.wheel_mode.label(),
                                     next_mode.label()
                                 ),
-                                Some(TrayMenuAction::Hardware(HardwareCommand::SetSmartShift {
-                                    device_id: dev.id.clone(),
-                                    mode: next_mode,
-                                    auto_disengage: ss.auto_disengage,
-                                    threshold: ss.threshold,
-                                })),
+                                Some(TrayMenuAction::SaveHardware(
+                                    dev.id.clone(),
+                                    HardwareCommand::SetSmartShift {
+                                        device_id: dev.id.clone(),
+                                        mode: next_mode,
+                                        auto_disengage: ss.auto_disengage,
+                                        threshold: ss.threshold,
+                                    },
+                                )),
                             );
                         }
 
                         if dev.lighting.is_some() {
-                            push_item(
-                                MF_STRING,
-                                "   Lighting: Electric Cobalt (#0047FF)",
-                                Some(TrayMenuAction::SaveLighting {
+                            use RgbEffectKind::{Off, Static};
+                            for (name, effect, rgb) in [
+                                ("Cobalt", Static, [0x00, 0x47, 0xFF]),
+                                ("White", Static, [0xF5, 0xF5, 0xF7]),
+                                ("Off", Off, [0x00, 0x00, 0x00]),
+                            ] {
+                                let command = HardwareCommand::SetLighting {
                                     device_id: dev.id.clone(),
-                                    effect: RgbEffectKind::Static,
-                                    rgb: [0x00, 0x47, 0xFF],
-                                }),
-                            );
+                                    effect,
+                                    rgb,
+                                    brightness: 100,
+                                    speed: 5,
+                                };
+                                push_item(
+                                    MF_STRING,
+                                    &format!("   Lighting: {name}"),
+                                    Some(TrayMenuAction::SaveHardware(dev.id.clone(), command)),
+                                );
+                            }
+                        }
+
+                        if let Some(onboard) = &dev.onboard_profiles {
+                            let stored = onboard.mode == OnboardMode::OnboardMemory;
+                            let (flag, mode) = if stored {
+                                (MF_CHECKED, OnboardMode::SoftwareControl)
+                            } else {
+                                (MF_UNCHECKED, OnboardMode::OnboardMemory)
+                            };
+                            let command = HardwareCommand::SetOnboardMode {
+                                device_id: dev.id.clone(),
+                                mode,
+                                slot: onboard.active_slot,
+                            };
                             push_item(
-                                MF_STRING,
-                                "   Lighting: Pure Ice (#F5F5F7)",
-                                Some(TrayMenuAction::SaveLighting {
-                                    device_id: dev.id.clone(),
-                                    effect: RgbEffectKind::Static,
-                                    rgb: [0xF5, 0xF5, 0xF7],
-                                }),
-                            );
-                            push_item(
-                                MF_STRING,
-                                "   Lighting: Stealth Off",
-                                Some(TrayMenuAction::SaveLighting {
-                                    device_id: dev.id.clone(),
-                                    effect: RgbEffectKind::Off,
-                                    rgb: [0x00, 0x00, 0x00],
-                                }),
+                                MF_STRING | flag,
+                                "   Use Onboard Memory",
+                                Some(TrayMenuAction::SaveHardware(dev.id.clone(), command)),
                             );
                         }
 
@@ -303,7 +329,7 @@ pub fn show_tray_context_menu(
 
             push_item(
                 MF_STRING,
-                "Open Radial Actions Ring",
+                "Open Actions Ring",
                 Some(TrayMenuAction::OpenActionsRing),
             );
 
@@ -410,7 +436,7 @@ pub fn build_tray_tooltip(snapshots: &[DeviceSnapshot]) -> String {
             let chg = if b.charging.is_charging() { "⚡" } else { "" };
             format!("{}%{chg}", b.percentage)
         } else {
-            "Wired".to_string()
+            "Connected".to_string()
         };
         lines.push(format!("{}: {}", d.name, state));
     }
@@ -543,7 +569,6 @@ pub fn render_feather_tray_icon(snapshots: &[DeviceSnapshot]) -> HICON {
         }
     }
 
-    let _ = COLORREF(0);
     unsafe {
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -625,4 +650,47 @@ fn dist_to_seg(px: f32, py: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
     let dx = px - (a.0 + t * vx);
     let dy = py - (a.1 + t * vy);
     (dx * dx + dy * dy).sqrt()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{DpiStage, DpiState};
+
+    #[test]
+    fn dpi_menu_selects_a_stage() {
+        let mut device = DeviceSnapshot {
+            id: "mouse".into(),
+            dpi: Some(DpiState {
+                current_dpi: 1600,
+                default_dpi: 800,
+                min_dpi: 100,
+                max_dpi: 8000,
+                step_dpi: 50,
+                presets: vec![800, 1600],
+                active_stage: 1,
+                sensor_index: 0,
+            }),
+            ..Default::default()
+        };
+        let ticked = |device: &DeviceSnapshot| -> Vec<bool> {
+            dpi_items(device).iter().map(|(_, on, _)| *on).collect()
+        };
+        assert_eq!(ticked(&device), [false, true]);
+
+        // Two stages can have the same speed.
+        let mut profile = DpiProfile::from_presets(&[800, 1600], Some(800));
+        profile.stages.push(DpiStage {
+            dpi_x: 800,
+            ..profile.stages[0].clone()
+        });
+        device.dpi_profile = Some(profile);
+        assert_eq!(ticked(&device), [true, false, false]);
+        let (label, _, command) = &dpi_items(&device)[2];
+        assert_eq!(label.trim(), "DPI: 800");
+        assert!(matches!(
+            command,
+            HardwareCommand::SetDpiProfile { profile, .. } if profile.active_stage == 2
+        ));
+    }
 }

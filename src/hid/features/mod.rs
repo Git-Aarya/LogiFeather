@@ -2,6 +2,8 @@ pub mod battery;
 pub mod haptic;
 pub mod keyboard;
 pub mod mouse;
+pub mod onboard;
+pub mod pairing;
 pub mod reprog;
 pub mod root;
 
@@ -21,7 +23,13 @@ pub fn fap_call(
     timeout_ms: u32,
 ) -> Result<HidppPacket, HidppError> {
     let sw_id = cache.alloc_sw_id();
-    let pkt = HidppPacket::new_fap_long(cache.device_index, feature_index, function_id, sw_id, params);
+    let pkt = HidppPacket::new_fap_long(
+        cache.device_index,
+        feature_index,
+        function_id,
+        sw_id,
+        params,
+    );
     ch.transact(&pkt, timeout_ms)
 }
 
@@ -70,7 +78,11 @@ mod tests {
         fn transact(&mut self, req: &HidppPacket, _: u32) -> Result<HidppPacket, HidppError> {
             assert_eq!((req.device_index, req.sub_id, req.function_id()), (1, 0, 0));
             self.requests.push(req.clone());
-            let index = if req.payload[..2] == [0x10, 0x04] { 7 } else { 0 };
+            let index = if req.payload[..2] == [0x10, 0x04] {
+                7
+            } else {
+                0
+            };
             Ok(HidppPacket::new_long(1, 0, req.address, &[index]))
         }
 
@@ -84,7 +96,10 @@ mod tests {
         let mut channel = TestChannel::default();
         let mut cache = FeatureCache::new(1, (2, 0));
         for _ in 0..2 {
-            assert_eq!(resolve_feature(&mut channel, &mut cache, 0x1004).unwrap(), 7);
+            assert_eq!(
+                resolve_feature(&mut channel, &mut cache, 0x1004).unwrap(),
+                7
+            );
         }
         assert_eq!(channel.requests.len(), 1);
         assert_eq!(cache.get_feature_id(7), Some(0x1004));

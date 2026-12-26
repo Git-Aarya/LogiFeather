@@ -353,9 +353,141 @@ pub fn hidpp_device_type_to_kind(dev_type: u8) -> DeviceKind {
     }
 }
 
+pub fn silhouette(
+    kind: DeviceKind,
+    name: &str,
+    controls: &[crate::types::ReprogControlInfo],
+) -> crate::types::DeviceSilhouette {
+    use crate::types::{ControlHotspot, DeviceSilhouette, SilhouetteKind::*};
+    let n = name.to_ascii_lowercase();
+    let shape = match kind {
+        DeviceKind::Trackball => Trackball,
+        DeviceKind::Mouse if n.contains("305") || n.contains("304") => CompactMouse,
+        DeviceKind::Mouse
+            if n.starts_with('g') || n.contains("superlight") || n.contains("502") =>
+        {
+            GamingMouse
+        }
+        DeviceKind::Mouse => ErgoMouse,
+        DeviceKind::Keyboard if n.contains("mini") || n.contains("60") => CompactKeyboard,
+        DeviceKind::Keyboard if n.contains("tkl") || n.contains("515") || n.contains("g pro") => {
+            TklKeyboard
+        }
+        DeviceKind::Keyboard => FullKeyboard,
+        _ => Generic,
+    };
+    let mut hotspots: Vec<ControlHotspot> = Vec::new();
+    let mut add = |cid, x, y| {
+        if let Some(trigger) = cid_to_logical_trigger(cid) {
+            hotspots.push(ControlHotspot {
+                cid,
+                x,
+                y,
+                trigger,
+                label: lookup_cid_name(cid).into(),
+            });
+        }
+    };
+    if matches!(kind, DeviceKind::Mouse | DeviceKind::Trackball) {
+        let mx = n.contains("master");
+        add(0x52, if mx { 0.60 } else { 0.5 }, 0.21);
+        add(0x53, 0.14, 0.55);
+        add(0x56, 0.16, 0.41);
+        if mx {
+            add(0xc4, 0.60, 0.36);
+            add(0xc3, 0.11, 0.75);
+        }
+        if mx && n.contains('4') {
+            add(0x1a0, 0.23, 0.67);
+            add(0xd7, 0.10, 0.30);
+        }
+        if shape == CompactMouse || n.contains("502") {
+            add(0xfd, 0.5, 0.37);
+        }
+    }
+    if kind == DeviceKind::Keyboard
+        && (n.contains("515") || n.contains("g pro") || n.contains("915"))
+    {
+        let width = if shape == FullKeyboard { 0.042 } else { 0.055 };
+        for key in 0..12 {
+            add(
+                0xe0 + key,
+                0.105 + width * key as f32 + 0.025 * (key / 4) as f32,
+                0.08,
+            );
+        }
+        for h in &mut hotspots {
+            h.label = format!("F{}", h.cid - 0xe0 + 1);
+        }
+    }
+    if n.contains("master") {
+        for (trigger, y) in [
+            (LogicalTrigger::ThumbwheelLeft, 0.35),
+            (LogicalTrigger::ThumbwheelRight, 0.45),
+        ] {
+            hotspots.push(ControlHotspot {
+                cid: 0,
+                x: 0.29,
+                y,
+                trigger,
+                label: trigger.label().into(),
+            });
+        }
+    }
+    for c in controls {
+        if hotspots.iter().any(|h| h.cid == c.cid) {
+            continue;
+        }
+        let Some(trigger) = cid_to_logical_trigger(c.cid) else {
+            continue;
+        };
+        let (x, y) = match c.cid {
+            0xe0..=0xeb => (0.11 + 0.055 * (c.cid - 0xe0) as f32, 0.09),
+            0xd0..=0xd6 => (0.69 + 0.045 * (c.cid - 0xd0) as f32, 0.18),
+            0x6e..=0x79 => (0.035, 0.07 + 0.075 * (c.cid - 0x6e) as f32),
+            _ => (0.1 + 0.1 * (hotspots.len() % 9) as f32, 0.88),
+        };
+        hotspots.push(ControlHotspot {
+            cid: c.cid,
+            x,
+            y,
+            trigger,
+            label: c.name.clone(),
+        });
+    }
+    DeviceSilhouette {
+        kind: shape,
+        hotspots,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn device_controls_are_in_bounds() {
+        for name in [
+            "MX Master 4",
+            "MX Master 3S",
+            "G305",
+            "G502",
+            "G Pro X Superlight",
+            "G515 LIGHTSPEED TKL",
+            "G Pro Mechanical Keyboard",
+        ] {
+            let kind = if name.contains("TKL") || name.contains("Keyboard") {
+                DeviceKind::Keyboard
+            } else {
+                DeviceKind::Mouse
+            };
+            let diagram = silhouette(kind, name, &[]);
+            assert!(!diagram.hotspots.is_empty());
+            assert!(diagram
+                .hotspots
+                .iter()
+                .all(|h| (0.0..=1.0).contains(&h.x) && (0.0..=1.0).contains(&h.y)));
+        }
+    }
     #[test]
     fn unique_products() {
         assert!(CATALOG.len() >= 80);

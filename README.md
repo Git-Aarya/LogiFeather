@@ -1,8 +1,8 @@
 # LogiFeather
 
-A featherweight, zero-Electron Windows alternative to Logitech G HUB and Logi Options+. LogiFeather targets **under 10 MB of private working set in the tray**. Actual memory use depends on connected devices and whether the control window is open.
+A featherweight Windows alternative to Logitech G HUB, Logi Options+ and Onboard Memory Manager. It is one small native executable without Electron, a web view or a background service. LogiFeather targets **under 10 MB of private memory in the tray** and under 15 MB with its window open. Actual memory use depends on connected devices and display scaling.
 
-The interface pairs a dark obsidian background with electric cobalt controls. Open the Control Deck from the tray to inspect devices. The eight-slice Actions Ring puts shortcuts around the pointer.
+Click the tray icon to open the studio. Its left side lists the connected devices with their battery level. The pages below it cover everything from pointer speed to receiver pairing.
 
 ## Getting started
 
@@ -12,40 +12,52 @@ The interface pairs a dark obsidian background with electric cobalt controls. Op
 
 If the device is busy, exit other utilities that control the same receiver and refresh. Features vary by firmware, connection, and which HID++ interfaces Windows exposes.
 
-| Area | Supported operations on compatible devices |
-| --- | --- |
-| Connection | HID++ 1.0 and 2.0 over Windows HID, plus native WinRT Bluetooth LE direct GATT |
-| Battery | Unified Battery, legacy status and voltage reports, BLE battery percentage |
-| Pointer | DPI stages, report rate, high-resolution scrolling, MagSpeed SmartShift and thumbwheel direction |
-| MX Master 4 | Separate thumb action button and Haptic Sense Panel bindings, haptic feedback and Actions Ring shortcuts |
-| G305 LIGHTSPEED | Receiver detection, battery readings and pointer settings when exposed |
-| G515 LIGHTSPEED TKL and G Pro Mechanical | RGB effects, onboard profiles and keyboard settings when exposed |
-| Easy-Switch | Select a paired host. A host change can disconnect the current PC. |
-| Remapping | Per-app profiles, four-way gestures, media controls, key chords, text and timed macros |
+## What it does
 
-Live checks confirmed the MX Master 4 over Logi Bolt and the G515 LIGHTSPEED TKL over LIGHTSPEED. The G Pro Mechanical and G305 are also in the device catalog. LogiFeather probes other HID++ 1.0 and 2.0 devices for available features, including over BLE GATT on compatible devices.
+Each function appears only when the connected device supports it.
+
+| Page | Functions |
+| --- | --- |
+| Sensitivity & Scroll | Up to five DPI stages with a default and a DPI shift stage, separate X and Y speed, report rate, angle snapping, lift-off distance, SmartShift, high-resolution and inverted scrolling, thumbwheel functions, haptic strength and events, Easy-Switch |
+| Assignments & G-Shift | A drawing of the device with every button that can be changed, a second G-Shift layer, five-way gestures with presets, and separate assignments per device, for all devices or per program |
+| Onboard Memory | Switch between software and onboard mode, edit, enable, copy, write and restore the profile slots, and import or export a slot as a file |
+| LIGHTSYNC & Keys | Effects, color picker, painting of single keys, screen sampler, the same lighting on all devices, Fn key behavior and the keys that Game Mode disables |
+| Smart Actions | Recording of keys, clicks and pauses, a step editor, repeat modes, and templates to start from |
+| Actions Ring | Eight bubbles around the pointer, folders with up to eight more, icons, and a separate ring per program |
+| App Profiles | Profiles from running programs, a file or a preset, each with its own DPI, lighting, thumbwheel function, gestures and assignments |
+| Pairing, Flow & Settings | Pairing and unpairing on Logi Bolt, LIGHTSPEED and Unifying receivers, Flow between two computers, startup, battery warnings, import and export of all settings |
+
+LogiFeather talks HID++ 1.0 and 2.0 over Windows HID and over Bluetooth LE.
+
+Live checks confirmed the MX Master 4 over Logi Bolt and the G515 LIGHTSPEED TKL over LIGHTSPEED. The G Pro Mechanical and G305 are also in the device catalog. Other HID++ 1.0 and 2.0 devices are probed for the features they report.
+
+The hardware functions of Game Mode cover single keys. Combinations such as Alt+Tab and Alt+F4 cannot be disabled that way.
 
 ## Command line
 
 | Flag | Purpose |
 | --- | --- |
 | `--status` | Probe attached devices and exit. Use `cargo run -- --status` for console output in a development build. |
+| `--open` | Open the window even when the settings say to start hidden. |
 | `--minimized` | Start in the tray. The Windows startup entry uses this flag. |
 | `--portable` | Use settings beside the executable. An existing `logifeather.portable.toml` there also selects portable mode. |
 
 ## Configuration
 
-The default file is `%APPDATA%\LogiFeather\config.toml`. Use a writable directory for portable mode. Close the application before editing settings by hand.
+The default file is `%APPDATA%\LogiFeather\config.toml`. Use a writable directory for portable mode. After editing the file by hand, choose Reload under Settings file. A file with an error is not loaded, and the message says where the error is.
 
 | TOML section | Contents |
 | --- | --- |
-| `[general]` | Startup, polling interval (90 seconds), battery alerts (15%), remapping and visual effects |
-| `[devices."<device ID>"]` | Optional DPI, report rate, scroll, haptic, lighting, keyboard and profile overrides |
+| `[general]` | Startup, polling interval (90 seconds), battery alerts (15%), remapping, synced lighting and visual effects |
+| `[devices."<device ID>"]` | Saved DPI stages, report rate, scroll, haptic, lighting, keyboard and onboard settings, plus `bindings` and `gshift_bindings` of that device |
 | `[global_bindings.<trigger>]` | One action per trigger, including `mouse_back`, `gesture_button`, `action_button`, `haptic_panel`, `"cid:0x00c3"` and `"g_key:1"` |
-| `[[app_profiles]]` | Executable names, enabled state, optional DPI, bindings and optional ring override |
-| `[[actions_ring]]` | Exactly eight entries with a label, subtitle and action |
+| `[global_gshift_bindings.<trigger>]` | The same while a button with the G-Shift action is held |
+| `[[app_profiles]]` | Executable names, enabled state, and optional DPI, lighting, thumbwheel mode, gestures, bindings and ring |
+| `[[actions_ring]]` | Exactly eight entries with a label, icon and action. An entry with `folder_children` opens a second ring. |
+| `[[smart_actions]]` | Steps, release steps and repeat mode of each smart action |
+| `[flow]` | Address, screen edge, port and shared key of the other computer |
 
-The first enabled profile matching the foreground executable wins. Name matching ignores ASCII case. Missing bindings fall back to the global map. The editor, browser, video and gaming examples are disabled initially.
+The first enabled profile matching the foreground executable wins. Name matching ignores ASCII case. Missing bindings fall back to the device and then to the global map. The editor, browser, video and gaming examples are disabled initially.
 
 Append this profile to map the back button to the previous tab in Firefox.
 
@@ -62,11 +74,15 @@ action = "prev_tab"
 
 By default, tapping the gesture button opens Task View. Hold and move left or right to switch desktops, up to maximize, or down to show the desktop. Release to execute. The default threshold is 38 pixels when using cursor movement. Supported devices can supply raw motion instead.
 
-### Shortcuts and timed macros
+### Actions Ring
 
-In builds with interactive shortcut recording, select a binding in the Control Deck, start recording and press the key combination you want to assign. For a sequence of actions, edit the TOML file.
+Click a bubble or press its number from 1 to 8. The first bubble is at the top and the others follow clockwise. Clicking the center, a right-click, Escape and Backspace leave a folder or close the ring. The ring does not take the keyboard focus, so a chosen shortcut goes to the program you were using.
 
-This example copies selected text, waits 150 ms and pastes it. On an MX Master 4, it changes the thumb action button without changing the Haptic Sense Panel. Replace any existing table for the same trigger.
+### Smart actions
+
+Create one from a template or record it. The recorder stops after two minutes or 500 steps. An action can run once, repeat while the button is held, repeat until the next press, or run separate steps on press and on release.
+
+Timed macros can also be written into the TOML file. This example copies selected text, waits 150 ms and pastes it. Replace any existing table for the same trigger.
 
 ```toml
 [global_bindings.action_button]
@@ -79,11 +95,19 @@ steps = [
 ]
 ```
 
-Use `key_down` and `key_up` with a `key` field to hold and release a key, or `{ step = "text", text = "Hello" }` to type text. Each run executes up to 64 steps, waits at most 5,000 ms in total and releases keys still held by the sequence. Timed macros run in the background. Input goes to the focused window, even if the focus changes during a delay.
+Input goes to the focused window, even if the focus changes during a delay.
+
+### Flow
+
+Flow links two computers on the same local network that both run LogiFeather. Rest the pointer against the chosen screen edge to move the linked devices to the other computer, and the text on the clipboard if that is enabled.
+
+Enter the same shared key of at least 12 characters on both computers, the address of the other one, and the Easy-Switch channel under which your devices know it. Windows may ask whether LogiFeather may accept connections. Flow is off by default, and no port is open while it is off.
 
 ## Privacy and device safety
 
-LogiFeather requires no administrator privileges, collects no telemetry and does not flash firmware. Hardware changes such as onboard profiles can persist on the device. Per-app matching reads the foreground executable name locally. Only import trusted TOML files. A `launch_command` binding can run programs with your account's permissions.
+LogiFeather requires no administrator privileges, collects no telemetry and does not flash firmware. Onboard profiles are written to the device only when you choose to write, copy or restore a slot, and they stay there without LogiFeather. Per-app matching reads the foreground executable name locally.
+
+Flow encrypts clipboard text with a key derived from the shared key. The settings file and its exports contain that key in plain text, so treat them as private. Only import files you trust, because an action can run programs with your account's permissions.
 
 ## Build on Windows
 

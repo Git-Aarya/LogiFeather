@@ -40,6 +40,18 @@ impl Rgba {
         Self { a, ..self }
     }
 
+    /// `t` = 0 gives `self` and 1 gives `other`.
+    pub fn mix(self, other: Self, t: f32) -> Self {
+        let t = t.clamp(0.0, 1.0);
+        let blend = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
+        Self {
+            r: blend(self.r, other.r),
+            g: blend(self.g, other.g),
+            b: blend(self.b, other.b),
+            a: blend(self.a, other.a),
+        }
+    }
+
     pub const fn to_bgra_u32(self) -> u32 {
         ((self.a as u32) << 24)
             | ((self.r as u32) << 16)
@@ -68,6 +80,37 @@ impl RectF {
             right,
             bottom,
         }
+    }
+
+    pub const fn xywh(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self::new(x, y, x + w, y + h)
+    }
+
+    pub fn inset(&self, dx: f32, dy: f32) -> Self {
+        Self::new(
+            self.left + dx,
+            self.top + dy,
+            self.right - dx,
+            self.bottom - dy,
+        )
+    }
+
+    pub fn intersect(&self, other: &Self) -> Self {
+        let left = self.left.max(other.left);
+        let top = self.top.max(other.top);
+        Self::new(
+            left,
+            top,
+            self.right.min(other.right).max(left),
+            self.bottom.min(other.bottom).max(top),
+        )
+    }
+
+    pub fn center(&self) -> (f32, f32) {
+        (
+            (self.left + self.right) * 0.5,
+            (self.top + self.bottom) * 0.5,
+        )
     }
 
     pub fn contains(&self, x: f32, y: f32) -> bool {
@@ -108,6 +151,54 @@ pub const COLOR_ERROR: Rgba = Rgba::hex(0xFF6B6B);
 
 pub const CARD_RADIUS: f32 = 16.0;
 pub const PILL_RADIUS: f32 = 999.0;
+
+/// Colors given to new DPI stages, in order.
+pub const STAGE_COLORS: [[u8; 3]; 5] = [
+    [0x00, 0x47, 0xFF],
+    [0x34, 0xC7, 0x59],
+    [0xFF, 0x9F, 0x0A],
+    [0xFF, 0x45, 0x3A],
+    [0x7C, 0x3A, 0xED],
+];
+
+/// Hue in degrees, saturation and value from 0 to 1.
+pub fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [u8; 3] {
+    let channel = |n: f32| {
+        let k = (n + h / 60.0).rem_euclid(6.0);
+        let f = v - v * s * k.min(4.0 - k).clamp(0.0, 1.0);
+        (f * 255.0).round() as u8
+    };
+    [channel(5.0), channel(3.0), channel(1.0)]
+}
+
+pub fn rgb_to_hsv([r, g, b]: [u8; 3]) -> (f32, f32, f32) {
+    let (r, g, b) = (r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0);
+    let max = r.max(g).max(b);
+    let delta = max - r.min(g).min(b);
+    let h = if delta == 0.0 {
+        0.0
+    } else if max == r {
+        60.0 * ((g - b) / delta).rem_euclid(6.0)
+    } else if max == g {
+        60.0 * ((b - r) / delta + 2.0)
+    } else {
+        60.0 * ((r - g) / delta + 4.0)
+    };
+    (h, if max == 0.0 { 0.0 } else { delta / max }, max)
+}
+
+pub fn hex_color([r, g, b]: [u8; 3]) -> String {
+    format!("#{r:02X}{g:02X}{b:02X}")
+}
+
+pub fn parse_hex_color(text: &str) -> Option<[u8; 3]> {
+    let hex = text.trim().trim_start_matches('#');
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let [_, r, g, b] = u32::from_str_radix(hex, 16).ok()?.to_be_bytes();
+    Some([r, g, b])
+}
 
 /// Curated hardware RGB presets led by Electric Cobalt.
 pub const RGB_SWATCH_PRESETS: &[(&str, [u8; 3])] = &[
@@ -186,5 +277,24 @@ pub fn trim_working_set_to_tray() {
         let proc = GetCurrentProcess();
         let _ = SetProcessWorkingSetSize(proc, usize::MAX, usize::MAX);
         let _ = K32EmptyWorkingSet(proc);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn colors_convert_both_ways() {
+        for &(_, rgb) in RGB_SWATCH_PRESETS {
+            let (h, s, v) = rgb_to_hsv(rgb);
+            let back = hsv_to_rgb(h, s, v);
+            assert!(rgb.iter().zip(back).all(|(a, b)| a.abs_diff(b) <= 1), "{rgb:?}");
+            assert_eq!(parse_hex_color(&hex_color(rgb)), Some(rgb));
+        }
+        assert_eq!(hsv_to_rgb(0.0, 1.0, 1.0), [255, 0, 0]);
+        assert_eq!(hsv_to_rgb(360.0, 1.0, 1.0), [255, 0, 0]);
+        assert_eq!(parse_hex_color("12345"), None);
+        assert_eq!(parse_hex_color("+12345"), None);
     }
 }

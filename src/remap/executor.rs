@@ -1,7 +1,7 @@
 use super::{cursor, RemapUiEvent, Shared, SYNTHETIC_EXTRA_INFO};
 use crate::types::{
-    DeviceControlAction, HardwareCommand, KeyMod, MediaAction, RemapAction, RgbEffectKind,
-    SysAction,
+    DeviceControlAction, HardwareCommand, KeyMod, MacroStep, MediaAction, RemapAction,
+    RgbEffectKind, SysAction,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
@@ -39,6 +39,10 @@ fn parse_key(key: &str) -> Option<VIRTUAL_KEY> {
         return Some(VIRTUAL_KEY(VK_F1.0 + n - 1));
     }
     Some(match key.as_str() {
+        "CTRL" | "CONTROL" => VK_CONTROL,
+        "ALT" => VK_MENU,
+        "SHIFT" => VK_SHIFT,
+        "WIN" | "LWIN" => VK_LWIN,
         "TAB" => VK_TAB,
         "ENTER" | "RETURN" => VK_RETURN,
         "SPACE" => VK_SPACE,
@@ -105,10 +109,13 @@ fn send(events: &[INPUT]) {
     }
 }
 fn chord(keys: &[VIRTUAL_KEY]) {
+    emit_chord(keys, send)
+}
+fn emit_chord(keys: &[VIRTUAL_KEY], emit: impl FnOnce(&[INPUT])) {
     let mut events = Vec::with_capacity(2 * keys.len());
     events.extend(keys.iter().map(|&k| input(k, 0, KEYBD_EVENT_FLAGS(0))));
     events.extend(keys.iter().rev().map(|&k| input(k, 0, KEYEVENTF_KEYUP)));
-    send(&events)
+    emit(&events)
 }
 fn system(action: SysAction) {
     use SysAction::*;
@@ -170,24 +177,82 @@ fn hardware(shared: &Shared, action: &DeviceControlAction) -> Option<HardwareCom
     })
 }
 
+fn type_text(text: &str, mut emit: impl FnMut(&[INPUT])) {
+    let mut batch = Vec::with_capacity(128);
+    for unit in text.encode_utf16() {
+        batch.push(input(VIRTUAL_KEY(0), unit, KEYEVENTF_UNICODE));
+        batch.push(input(
+            VIRTUAL_KEY(0),
+            unit,
+            KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+        ));
+        if batch.len() == 128 {
+            emit(&batch);
+            batch.clear()
+        }
+    }
+    emit(&batch)
+}
+fn tap(modifiers: &[KeyMod], key: &str, held: &[VIRTUAL_KEY], emit: impl FnOnce(&[INPUT])) {
+    let Some(key) = parse_key(key) else { return };
+    let mut keys: Vec<_> = modifiers
+        .iter()
+        .map(|m| match m {
+            KeyMod::Ctrl => VK_CONTROL,
+            KeyMod::Alt => VK_MENU,
+            KeyMod::Shift => VK_SHIFT,
+            KeyMod::Win => VK_LWIN,
+        })
+        .collect();
+    keys.push(key);
+    keys.retain(|k| !held.contains(k));
+    emit_chord(&keys, emit)
+}
+
+const MAX_STEPS: usize = 64;
+
+fn run_sequence(
+    steps: &[MacroStep],
+    mut emit: impl FnMut(&[INPUT]),
+    mut sleep: impl FnMut(std::time::Duration),
+) {
+    let mut remaining = 5000;
+    let mut held = Vec::new();
+    for step in steps.iter().take(MAX_STEPS) {
+        match step {
+            MacroStep::KeyDown { key } => {
+                if let Some(k) = parse_key(key).filter(|k| !held.contains(k)) {
+                    held.push(k);
+                    emit(&[input(k, 0, KEYBD_EVENT_FLAGS(0))]);
+                }
+            }
+            MacroStep::KeyUp { key } => {
+                if let Some(k) = parse_key(key).filter(|k| held.contains(k)) {
+                    held.retain(|v| *v != k);
+                    emit(&[input(k, 0, KEYEVENTF_KEYUP)]);
+                }
+            }
+            MacroStep::DelayMs { ms } => {
+                let delay = remaining.min(*ms);
+                remaining -= delay;
+                sleep(std::time::Duration::from_millis(delay.into()));
+            }
+            MacroStep::Text { text } => type_text(text, &mut emit),
+            MacroStep::KeyTap { modifiers, key } => tap(modifiers, key, &held, &mut emit),
+        }
+    }
+    for k in held.into_iter().rev() {
+        emit(&[input(k, 0, KEYEVENTF_KEYUP)]);
+    }
+}
+
 pub(super) fn execute(shared: &Shared, action: &RemapAction) {
     use RemapAction::*;
     match action {
         Passthrough | Disabled => {}
         Gesture { click, .. } => execute(shared, click),
         KeyChord { modifiers, key } => {
-            let Some(key) = parse_key(key) else { return };
-            let mut keys: Vec<_> = modifiers
-                .iter()
-                .map(|m| match m {
-                    KeyMod::Ctrl => VK_CONTROL,
-                    KeyMod::Alt => VK_MENU,
-                    KeyMod::Shift => VK_SHIFT,
-                    KeyMod::Win => VK_LWIN,
-                })
-                .collect();
-            keys.push(key);
-            chord(&keys)
+            tap(modifiers, key, &[], send);
         }
         Media { action } => {
             use MediaAction::*;
@@ -202,21 +267,17 @@ pub(super) fn execute(shared: &Shared, action: &RemapAction) {
             }])
         }
         System { action } => system(*action),
-        TextMacro { text } => {
-            let mut batch = Vec::with_capacity(128);
-            for unit in text.encode_utf16() {
-                batch.push(input(VIRTUAL_KEY(0), unit, KEYEVENTF_UNICODE));
-                batch.push(input(
-                    VIRTUAL_KEY(0),
-                    unit,
-                    KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
-                ));
-                if batch.len() == 128 {
-                    send(&batch);
-                    batch.clear()
-                }
+        TextMacro { text } => type_text(text, send),
+        MacroSequence { steps, .. } => {
+            let steps = &steps[..steps.len().min(MAX_STEPS)];
+            if steps.iter().any(|s| matches!(s, MacroStep::DelayMs { .. })) {
+                let steps = steps.to_vec();
+                let _ = std::thread::Builder::new()
+                    .stack_size(128 * 1024)
+                    .spawn(move || run_sequence(&steps, send, std::thread::sleep));
+            } else {
+                run_sequence(steps, send, std::thread::sleep);
             }
-            send(&batch)
         }
         LaunchCommand { program, args } => {
             let _ = std::process::Command::new(program).args(args).spawn();
@@ -241,6 +302,44 @@ pub(super) fn execute(shared: &Shared, action: &RemapAction) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn truncated_macro_releases_held_keys_and_caps_delays() {
+        use MacroStep::*;
+        let mut steps = vec![
+            KeyDown { key: "ctrl".into() },
+            KeyDown {
+                key: "shift".into(),
+            },
+            KeyUp {
+                key: "control".into(),
+            },
+            DelayMs { ms: 4900 },
+        ];
+        steps.resize(MAX_STEPS, DelayMs { ms: u32::MAX });
+        steps.push(KeyDown { key: "alt".into() });
+        let mut events = vec![];
+        let mut elapsed = 0;
+        run_sequence(
+            &steps,
+            |batch| {
+                for event in batch {
+                    let k = unsafe { event.Anonymous.ki };
+                    events.push((k.wVk, k.dwFlags.contains(KEYEVENTF_KEYUP)));
+                }
+            },
+            |d| elapsed += d.as_millis(),
+        );
+        assert_eq!(elapsed, 5000);
+        assert_eq!(
+            events,
+            [
+                (VK_CONTROL, false),
+                (VK_SHIFT, false),
+                (VK_CONTROL, true),
+                (VK_SHIFT, true)
+            ]
+        );
+    }
     #[test]
     fn key_names() {
         for (s, k) in [

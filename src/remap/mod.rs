@@ -360,6 +360,20 @@ mod tests {
         assert_eq!(direction(20, 20, 38), Click);
     }
     #[test]
+    fn independent_thumb_controls() {
+        let mut s = State::default();
+        s.config
+            .set_global_binding(LogicalTrigger::ActionButton, RemapAction::Disabled);
+        assert_eq!(
+            s.hid_event("mx", &[0xd7], None),
+            vec![Output::Action(RemapAction::Disabled)]
+        );
+        assert_eq!(
+            s.hid_event("mx", &[0xd7, 0x1a0], None),
+            vec![Output::Action(RemapAction::OpenActionsRing)]
+        );
+    }
+    #[test]
     fn separate_motion_reports_do_not_release() {
         let mut s = State::default();
         assert!(s.hid_event("dev1", &[0xc3], None).is_empty());
@@ -379,9 +393,15 @@ mod tests {
     fn diverted_passthrough_preserves_press_and_release() {
         let mut s = State::default();
         let t = LogicalTrigger::MouseBack;
-        assert_eq!(s.hid_event("dev1", &[0x53], None), vec![Output::Mouse(t, true)]);
+        assert_eq!(
+            s.hid_event("dev1", &[0x53], None),
+            vec![Output::Mouse(t, true)]
+        );
         assert!(s.hid_event("dev1", &[0x53], None).is_empty());
-        assert_eq!(s.hid_event("dev1", &[], None), vec![Output::Mouse(t, false)]);
+        assert_eq!(
+            s.hid_event("dev1", &[], None),
+            vec![Output::Mouse(t, false)]
+        );
     }
     #[test]
     fn diversion_filters_and_deduplicates() {

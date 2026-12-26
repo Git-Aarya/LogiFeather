@@ -1,94 +1,145 @@
 use windows::Win32::Foundation::HANDLE;
-use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 use windows::Win32::System::ProcessStatus::{
     K32EmptyWorkingSet, K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     PROCESS_MEMORY_COUNTERS_EX,
 };
 use windows::Win32::System::Threading::GetCurrentProcess;
 
-pub const fn rgb_hex(hex: u32) -> D2D1_COLOR_F {
-    rgba_hex(hex, 1.0)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rgba {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
 }
 
-pub const fn rgba_hex(hex: u32, alpha: f32) -> D2D1_COLOR_F {
-    let r = ((hex >> 16) & 0xFF) as f32 / 255.0;
-    let g = ((hex >> 8) & 0xFF) as f32 / 255.0;
-    let b = (hex & 0xFF) as f32 / 255.0;
-    D2D1_COLOR_F { r, g, b, a: alpha }
+impl Rgba {
+    pub const fn hex(rgb: u32) -> Self {
+        Self::hex_alpha(rgb, 255)
+    }
+
+    pub const fn hex_alpha(rgb: u32, a: u8) -> Self {
+        Self {
+            r: ((rgb >> 16) & 0xFF) as u8,
+            g: ((rgb >> 8) & 0xFF) as u8,
+            b: (rgb & 0xFF) as u8,
+            a,
+        }
+    }
+
+    pub const fn from_rgb(rgb: [u8; 3], a: u8) -> Self {
+        Self {
+            r: rgb[0],
+            g: rgb[1],
+            b: rgb[2],
+            a,
+        }
+    }
+
+    pub const fn with_alpha(self, a: u8) -> Self {
+        Self { a, ..self }
+    }
+
+    pub const fn to_bgra_u32(self) -> u32 {
+        ((self.a as u32) << 24)
+            | ((self.r as u32) << 16)
+            | ((self.g as u32) << 8)
+            | (self.b as u32)
+    }
+
+    pub const fn to_colorref_u32(self) -> u32 {
+        ((self.b as u32) << 16) | ((self.g as u32) << 8) | (self.r as u32)
+    }
 }
 
-pub fn rgb_bytes(rgb: [u8; 3], alpha: f32) -> D2D1_COLOR_F {
-    D2D1_COLOR_F {
-        r: rgb[0] as f32 / 255.0,
-        g: rgb[1] as f32 / 255.0,
-        b: rgb[2] as f32 / 255.0,
-        a: alpha,
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct RectF {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+impl RectF {
+    pub const fn new(left: f32, top: f32, right: f32, bottom: f32) -> Self {
+        Self {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.left && x <= self.right && y >= self.top && y <= self.bottom
+    }
+
+    pub fn width(&self) -> f32 {
+        (self.right - self.left).max(0.0)
+    }
+
+    pub fn height(&self) -> f32 {
+        (self.bottom - self.top).max(0.0)
     }
 }
 
 // ---------------------------------------------------------------------------
-// Archytas Studio Design Tokens (from studio-site/app/globals.css)
+// Dark Obsidian & Electric Cobalt Color Palette
 // ---------------------------------------------------------------------------
-pub const COLOR_BG: D2D1_COLOR_F = rgb_hex(0x000000);
-pub const COLOR_SURFACE: D2D1_COLOR_F = rgb_hex(0x0F1013);
-pub const COLOR_SURFACE_RAISED: D2D1_COLOR_F = rgb_hex(0x17191D);
-pub const COLOR_SURFACE_HOVER: D2D1_COLOR_F = rgb_hex(0x1E2128);
-pub const COLOR_BORDER: D2D1_COLOR_F = rgb_hex(0x23252B);
-pub const COLOR_BORDER_SUBTLE: D2D1_COLOR_F = rgb_hex(0x191B20);
+pub const COLOR_BG: Rgba = Rgba::hex(0x000000);
+pub const COLOR_SURFACE: Rgba = Rgba::hex(0x0F1013);
+pub const COLOR_SURFACE_RAISED: Rgba = Rgba::hex(0x17191D);
+pub const COLOR_SURFACE_HOVER: Rgba = Rgba::hex(0x1E2128);
+pub const COLOR_BORDER: Rgba = Rgba::hex(0x23252B);
 
-pub const COLOR_TEXT_PRIMARY: D2D1_COLOR_F = rgb_hex(0xF5F5F7);
-pub const COLOR_TEXT_SECONDARY: D2D1_COLOR_F = rgb_hex(0xA1A1A6);
-pub const COLOR_TEXT_TERTIARY: D2D1_COLOR_F = rgb_hex(0x6E6E73);
+pub const COLOR_TEXT_PRIMARY: Rgba = Rgba::hex(0xF5F5F7);
+pub const COLOR_TEXT_SECONDARY: Rgba = Rgba::hex(0xA1A1A6);
+pub const COLOR_TEXT_TERTIARY: Rgba = Rgba::hex(0x6E6E73);
 
-pub const COLOR_ACCENT: D2D1_COLOR_F = rgb_hex(0x0047FF);
-pub const COLOR_ACCENT_TEXT: D2D1_COLOR_F = rgb_hex(0x5B8CFF);
-pub const COLOR_ACCENT_HOVER: D2D1_COLOR_F = rgb_hex(0x1A5CFF);
-pub const COLOR_ACCENT_SOFT: D2D1_COLOR_F = rgba_hex(0x0047FF, 0.18);
-pub const COLOR_ACCENT_GLOW_INNER: D2D1_COLOR_F = rgba_hex(0x0047FF, 0.22);
-pub const COLOR_ACCENT_LINE: D2D1_COLOR_F = rgba_hex(0x0047FF, 0.72);
-pub const COLOR_TRANSPARENT_ACCENT: D2D1_COLOR_F = rgba_hex(0x0047FF, 0.0);
+pub const COLOR_ACCENT: Rgba = Rgba::hex(0x0047FF);
+pub const COLOR_ACCENT_TEXT: Rgba = Rgba::hex(0x5B8CFF);
+pub const COLOR_ACCENT_HOVER: Rgba = Rgba::hex(0x1A5CFF);
+pub const COLOR_ACCENT_SOFT: Rgba = Rgba::hex_alpha(0x0047FF, 46); // ~0.18 alpha
+pub const COLOR_ACCENT_RING: Rgba = Rgba::hex_alpha(0x0047FF, 56); // ~0.22 alpha
 
-pub const COLOR_SUCCESS: D2D1_COLOR_F = rgb_hex(0x34C759);
-pub const COLOR_SUCCESS_SOFT: D2D1_COLOR_F = rgba_hex(0x34C759, 0.16);
-pub const COLOR_WARNING: D2D1_COLOR_F = rgb_hex(0xFFB020);
-pub const COLOR_ERROR: D2D1_COLOR_F = rgb_hex(0xFF6B6B);
-pub const COLOR_ERROR_SOFT: D2D1_COLOR_F = rgba_hex(0xFF6B6B, 0.16);
+pub const COLOR_SUCCESS: Rgba = Rgba::hex(0x34C759);
+pub const COLOR_WARNING: Rgba = Rgba::hex(0xFFB020);
+pub const COLOR_ERROR: Rgba = Rgba::hex(0xFF6B6B);
 
 pub const CARD_RADIUS: f32 = 16.0;
 pub const PILL_RADIUS: f32 = 999.0;
 
-/// Curated RGB hardware presets led by Archytas Electric Cobalt.
+/// Curated hardware RGB presets led by Electric Cobalt.
 pub const RGB_SWATCH_PRESETS: &[(&str, [u8; 3])] = &[
-    ("Archytas Cobalt", [0x00, 0x47, 0xFF]),
+    ("Electric Cobalt", [0x00, 0x47, 0xFF]),
     ("Pure Ice", [0xF5, 0xF5, 0xF7]),
     ("Cyber Mint", [0x34, 0xC7, 0x59]),
     ("Glacier Cyan", [0x00, 0xD4, 0xFF]),
-    ("Electric Violet", [0x7C, 0x3A, 0xED]),
+    ("Vivid Violet", [0x7C, 0x3A, 0xED]),
     ("Solar Amber", [0xFF, 0x9F, 0x0A]),
     ("Signal Crimson", [0xFF, 0x45, 0x3A]),
-    ("Stealth Rose", [0xFF, 0x2D, 0x55]),
+    ("Neon Rose", [0xFF, 0x2D, 0x55]),
 ];
 
-/// Exact Archytas origami 3-facet polygons normalized in `1738 x 508` coordinate space.
-pub const LOGO_VIEWBOX_W: f32 = 1738.0;
-pub const LOGO_VIEWBOX_H: f32 = 508.0;
-pub const LOGO_LEFT_WING: &[(f32, f32)] = &[
-    (0.0, 0.0),
-    (399.0, 0.0),
-    (704.0, 490.0),
-    (396.0, 252.0),
+/// Original LogiFeather vector feather silhouette in normalized `24 x 24` coordinate space.
+pub const FEATHER_VIEWBOX: f32 = 24.0;
+pub const FEATHER_UPPER_VANE: &[(f32, f32)] = &[
+    (4.2, 17.6),
+    (6.8, 10.2),
+    (13.2, 4.4),
+    (21.8, 2.0),
+    (16.6, 9.2),
+    (10.2, 14.8),
 ];
-pub const LOGO_CENTER_BODY: &[(f32, f32)] = &[
-    (427.0, 0.0),
-    (642.0, 0.0),
-    (1312.0, 337.0),
-    (744.0, 508.0),
+pub const FEATHER_LOWER_VANE: &[(f32, f32)] = &[
+    (6.4, 18.4),
+    (11.4, 15.0),
+    (17.2, 9.8),
+    (20.4, 6.2),
+    (17.6, 13.4),
+    (12.2, 18.0),
 ];
-pub const LOGO_RIGHT_WING: &[(f32, f32)] = &[
-    (1737.0, 0.0),
-    (1339.0, 323.0),
-    (1015.0, 161.0),
-];
+pub const FEATHER_QUILL_STEM: ((f32, f32), (f32, f32)) = ((2.4, 21.6), (14.6, 9.4));
 
 /// Queries current process Private Usage (`PrivateMemorySize64`) and Working Set in megabytes.
 pub fn current_memory_stats_mb() -> (f64, f64) {
@@ -125,7 +176,7 @@ extern "system" {
     ) -> i32;
 }
 
-/// Releases unused GUI / D2D heap blocks & page cache back to the OS right after closing the flyout window to tray.
+/// Releases unused GUI heap blocks and trims the process working set immediately when closing to tray.
 pub fn trim_working_set_to_tray() {
     unsafe {
         let heap = GetProcessHeap();

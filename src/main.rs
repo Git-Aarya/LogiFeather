@@ -48,8 +48,12 @@ const TIMER_HOTPLUG_DEBOUNCE: usize = 701;
 #[link(name = "kernel32")]
 extern "system" {
     fn AttachConsole(dw_process_id: u32) -> i32;
+    fn GetStdHandle(n_std_handle: u32) -> isize;
+    fn GetFileType(h_file: isize) -> u32;
 }
 const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
+const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5; // -11i32 as u32
+const FILE_TYPE_UNKNOWN: u32 = 0;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -59,7 +63,12 @@ fn main() {
 
     if args.iter().any(|a| a == "--status" || a == "--probe" || a == "--help" || a == "-h") {
         unsafe {
-            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+            let stdout_h = GetStdHandle(STD_OUTPUT_HANDLE);
+            let already_redirected =
+                stdout_h != 0 && stdout_h != -1 && GetFileType(stdout_h) != FILE_TYPE_UNKNOWN;
+            if !already_redirected {
+                let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+            }
         }
         if args.iter().any(|a| a == "--help" || a == "-h") {
             println!("LogiFeather v1.0.0 — Featherweight Logitech G HUB & Options+ Alternative (<10 MB RAM)");

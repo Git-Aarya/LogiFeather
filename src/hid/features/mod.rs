@@ -7,7 +7,7 @@ pub mod root;
 
 use crate::hid::protocol::{FeatureCache, HidppChannel, HidppError, HidppPacket};
 
-pub const DEFAULT_TIMEOUT_MS: u32 = 380;
+pub const DEFAULT_TIMEOUT_MS: u32 = 1200;
 
 /// Helper to send a HID++ 2.0 FAP command using `FeatureCache`.
 /// Always uses 20-byte `0x11` long packets so Logi Bolt (`0xC548`), modern LIGHTSPEED (`0xC547`),

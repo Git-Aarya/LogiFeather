@@ -60,6 +60,25 @@ pub fn parse_ble_pnp_id(bytes: &[u8]) -> Option<(u16, u16, u16)> {
     Some((vid, pid, ver))
 }
 
+pub fn parse_ble_address_from_service_id(id: &str) -> Option<u64> {
+    let upper = id.to_ascii_uppercase();
+    // Look after `_DEV_` so we never match the 12-hex suffix of the GATT Service UUID (`011F2000046D`)!
+    let search_slice = match upper.find("_DEV_") {
+        Some(idx) => &upper[idx + 5..],
+        None => upper.as_str(),
+    };
+    for token in search_slice.split(|c: char| !c.is_ascii_hexdigit()) {
+        if token.len() == 12 && token != "011F2000046D" && token != "00805F9B34FB" {
+            if let Ok(addr) = u64::from_str_radix(token, 16) {
+                if addr != 0 {
+                    return Some(addr);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Fallback parser extracting `VID&02046D_PID&B042` from Windows BLE DeviceId strings.
 pub fn parse_vid_pid_from_ble_id(id: &str) -> Option<(u16, u16)> {
     let upper = id.to_ascii_uppercase();
@@ -167,14 +186,24 @@ pub fn enumerate_logitech_ble_devices() -> Vec<DiscoveredBleDevice> {
             continue;
         };
 
-        let Ok(ble_dev) = gatt_svc
-            .Session()
-            .and_then(|s| s.DeviceId())
-            .and_then(|did| did.Id())
-            .and_then(|parent_id| BluetoothLEDevice::FromIdAsync(&parent_id))
-            .map_err(|e| HidppError::Io(e.to_string()))
-            .and_then(|op| wait_winrt_op(op, 1200))
-        else {
+        let ble_dev_opt = parse_ble_address_from_service_id(&svc_id_str)
+            .and_then(|mac| {
+                BluetoothLEDevice::FromBluetoothAddressAsync(mac)
+                    .map_err(|e| HidppError::Io(e.to_string()))
+                    .and_then(|op| wait_winrt_op(op, 1200))
+                    .ok()
+            })
+            .or_else(|| {
+                gatt_svc
+                    .Session()
+                    .and_then(|s| s.DeviceId())
+                    .and_then(|did| did.Id())
+                    .and_then(|parent_id| BluetoothLEDevice::FromIdAsync(&parent_id))
+                    .map_err(|e| HidppError::Io(e.to_string()))
+                    .and_then(|op| wait_winrt_op(op, 1200))
+                    .ok()
+            });
+        let Some(ble_dev) = ble_dev_opt else {
             continue;
         };
 

@@ -71,7 +71,10 @@ pub enum ChargingState {
 
 impl ChargingState {
     pub fn is_charging(self) -> bool {
-        matches!(self, Self::Charging | Self::AlmostFull | Self::Full | Self::SlowCharging)
+        matches!(
+            self,
+            Self::Charging | Self::AlmostFull | Self::Full | Self::SlowCharging
+        )
     }
 
     pub fn status_label(self) -> &'static str {
@@ -389,6 +392,7 @@ pub enum LogicalTrigger {
     MouseMiddle,
     GestureButton,
     SmartShiftButton,
+    ActionButton,
     HapticPanel,
     ThumbwheelLeft,
     ThumbwheelRight,
@@ -404,6 +408,7 @@ impl LogicalTrigger {
             Self::MouseForward,
             Self::MouseMiddle,
             Self::GestureButton,
+            Self::ActionButton,
             Self::HapticPanel,
             Self::SmartShiftButton,
             Self::ThumbwheelLeft,
@@ -418,6 +423,7 @@ impl LogicalTrigger {
             Self::MouseMiddle => "Middle Wheel Click",
             Self::GestureButton => "Thumb Gesture Button",
             Self::SmartShiftButton => "Wheel Mode Shift Button",
+            Self::ActionButton => "Thumb Action Button",
             Self::HapticPanel => "Haptic Sense Panel (MX 4)",
             Self::ThumbwheelLeft => "Thumbwheel Scroll Left",
             Self::ThumbwheelRight => "Thumbwheel Scroll Right",
@@ -557,6 +563,28 @@ pub enum DeviceControlAction {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "step", rename_all = "snake_case")]
+pub enum MacroStep {
+    KeyTap {
+        #[serde(default)]
+        modifiers: Vec<KeyMod>,
+        key: String,
+    },
+    KeyDown {
+        key: String,
+    },
+    KeyUp {
+        key: String,
+    },
+    DelayMs {
+        ms: u32,
+    },
+    Text {
+        text: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RemapAction {
     Passthrough,
@@ -579,6 +607,10 @@ pub enum RemapAction {
         program: String,
         #[serde(default)]
         args: Vec<String>,
+    },
+    MacroSequence {
+        name: String,
+        steps: Vec<MacroStep>,
     },
     TextMacro {
         text: String,
@@ -628,6 +660,7 @@ impl RemapAction {
             },
             Self::OpenActionsRing => "Open Actions Ring".to_string(),
             Self::LaunchCommand { program, .. } => format!("Run {program}"),
+            Self::MacroSequence { name, .. } => format!("Macro: {name}"),
             Self::TextMacro { text } => {
                 let preview: String = text.chars().take(14).collect();
                 format!("Macro \"{preview}\"")

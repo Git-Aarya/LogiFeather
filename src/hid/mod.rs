@@ -34,6 +34,18 @@ struct ActiveDeviceNode {
 pub struct HardwareEngine {
     channels: Vec<Box<dyn HidppChannel>>,
     devices: Vec<ActiveDeviceNode>,
+    cached_by_slot: HashMap<(u16, u8), DeviceSnapshot>,
+}
+
+fn ping_with_wake_retry(
+    ch: &mut dyn HidppChannel,
+    device_index: u8,
+) -> Result<(u8, u8), HidppError> {
+    match root::ping_protocol(ch, device_index, 2200) {
+        Ok(proto) => Ok(proto),
+        Err(HidppError::Timeout) => root::ping_protocol(ch, device_index, 2000),
+        Err(other) => Err(other),
+    }
 }
 
 impl HardwareEngine {
@@ -41,6 +53,7 @@ impl HardwareEngine {
         Self {
             channels: Vec::new(),
             devices: Vec::new(),
+            cached_by_slot: HashMap::new(),
         }
     }
 
@@ -50,6 +63,14 @@ impl HardwareEngine {
 
     /// Discovers and hydrates all connected (and paired receiver-slot) Logitech peripherals across USB, LIGHTSPEED, Bolt, Unifying, and BLE GATT.
     pub fn refresh_all(&mut self, saved_settings: &HashMap<String, SavedDeviceSettings>) {
+        for dev in &self.devices {
+            if dev.snapshot.online || dev.snapshot.battery.is_some() {
+                self.cached_by_slot.insert(
+                    (dev.snapshot.product_id, dev.snapshot.device_index),
+                    dev.snapshot.clone(),
+                );
+            }
+        }
         self.undivert_all();
         self.devices.clear();
         self.channels.clear();
@@ -63,14 +84,11 @@ impl HardwareEngine {
         // 2. Enumerate Bluetooth Low Energy Direct GATT (`00010000-0000-1000-8000-011f2000046d`) devices (e.g. MX Master 4 `0xB042`)
         let ble_devices = enumerate_logitech_ble_devices();
         for ble in &ble_devices {
-            // Skip if an online HOGP device with the exact same PID is already active
+            // Skip if this exact device PID is already online (either via Bluetooth HOGP or via Logi Bolt / LIGHTSPEED WPID!)
             let already_active = self.devices.iter().any(|d| {
                 d.snapshot.online
-                    && d.snapshot.product_id == ble.product_id
-                    && matches!(
-                        d.snapshot.transport,
-                        TransportType::BluetoothHid | TransportType::BluetoothLeGatt
-                    )
+                    && (d.snapshot.product_id == ble.product_id
+                        || d.snapshot.wpid == Some(ble.product_id))
             });
             if !already_active {
                 self.discover_ble_device(ble);
@@ -179,7 +197,7 @@ impl HardwareEngine {
             let mut found_any_for_receiver = false;
             for slot in candidate_slots {
                 let slot_meta = paired_slots.iter().find(|s| s.slot == slot);
-                match root::ping_protocol(&mut *self.channels[ch_idx], slot, 220) {
+                match ping_with_wake_retry(&mut *self.channels[ch_idx], slot) {
                     Ok(proto) => {
                         let node = self.hydrate_online_device(
                             ch_idx,
@@ -193,11 +211,27 @@ impl HardwareEngine {
                             transport,
                             None,
                         );
+                        self.cached_by_slot
+                            .insert((group.product_id, slot), node.snapshot.clone());
                         self.devices.push(node);
                         found_any_for_receiver = true;
                     }
                     Err(HidppError::DeviceOffline | HidppError::Timeout) => {
                         if let Some(meta) = slot_meta {
+                            if let Some(mut prev) = self
+                                .cached_by_slot
+                                .get(&(group.product_id, slot))
+                                .cloned()
+                            {
+                                prev.online = false;
+                                self.devices.push(ActiveDeviceNode {
+                                    snapshot: prev,
+                                    channel_idx: Some(ch_idx),
+                                    cache: None,
+                                });
+                                found_any_for_receiver = true;
+                                continue;
+                            }
                             let wpid_cat = meta.wpid.and_then(lookup_pid);
                             let name = meta
                                 .name
@@ -752,10 +786,10 @@ impl HardwareEngine {
     fn try_wake_slot(&mut self, idx: usize, ch_idx: usize) -> bool {
         let snap = &self.devices[idx].snapshot;
         let slot = snap.device_index;
-        let Ok(proto) = root::ping_protocol(&mut *self.channels[ch_idx], slot, 260) else {
+        let Ok(proto) = ping_with_wake_retry(&mut *self.channels[ch_idx], slot) else {
             return false;
         };
-        self.devices[idx] = self.hydrate_online_device(
+        let hydrated = self.hydrate_online_device(
             ch_idx,
             slot,
             proto,
@@ -765,8 +799,11 @@ impl HardwareEngine {
             Some(snap.kind),
             snap.serial.clone(),
             snap.transport,
-            None,
+            snap.battery.clone(),
         );
+        self.cached_by_slot
+            .insert((hydrated.snapshot.product_id, slot), hydrated.snapshot.clone());
+        self.devices[idx] = hydrated;
         true
     }
 

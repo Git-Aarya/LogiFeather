@@ -12,17 +12,22 @@ pub const FEAT_ONBOARD_PROFILES: u16 = 0x8100;
 pub const FEAT_FN_INVERSION_LEGACY: u16 = 0x40A0;
 pub const FEAT_FN_INVERSION_V2: u16 = 0x40A2;
 pub const FEAT_FN_INVERSION_V3: u16 = 0x40A3;
+pub const FEAT_ONBOARD_PROFILES_V2: u16 = 0x8101;
+pub const FEAT_KEYBOARD_DISABLE_KEYS: u16 = 0x4521;
 pub const FEAT_DISABLE_KEYS: u16 = 0x4522;
 
-/// Default Archytas Electric Cobalt `[0x00, 0x47, 0xFF]`.
-pub const DEFAULT_ARCHYTAS_RGB: [u8; 3] = [0x00, 0x47, 0xFF];
+/// Default Electric Cobalt `[0x00, 0x47, 0xFF]`.
+pub const DEFAULT_COBALT_RGB: [u8; 3] = [0x00, 0x47, 0xFF];
 
-pub fn query_lighting(ch: &mut dyn HidppChannel, cache: &mut FeatureCache) -> Option<LightingState> {
+pub fn query_lighting(
+    ch: &mut dyn HidppChannel,
+    cache: &mut FeatureCache,
+) -> Option<LightingState> {
     if resolve_feature(ch, cache, FEAT_RGB_EFFECTS).is_ok() {
         return Some(LightingState {
             protocol: LightingProtocol::RgbEffects8071,
             effect: RgbEffectKind::Static,
-            rgb: DEFAULT_ARCHYTAS_RGB,
+            rgb: DEFAULT_COBALT_RGB,
             brightness: 100,
             speed: 5,
             software_control: false,
@@ -33,7 +38,7 @@ pub fn query_lighting(ch: &mut dyn HidppChannel, cache: &mut FeatureCache) -> Op
         return Some(LightingState {
             protocol: LightingProtocol::ColorLedEffects8070,
             effect: RgbEffectKind::Static,
-            rgb: DEFAULT_ARCHYTAS_RGB,
+            rgb: DEFAULT_COBALT_RGB,
             brightness: 100,
             speed: 5,
             software_control: false,
@@ -88,7 +93,14 @@ pub fn set_lighting(
     // 1. Modern `0x8071` (`RGB_EFFECTS` - e.g. Logitech G515 LIGHTSPEED TKL)
     if let Ok(idx) = resolve_feature(ch, cache, FEAT_RGB_EFFECTS) {
         // Claim software control (`func 0x05`: `[0x01, 0x03, 0x05]`) and wake RGB power mode (`func 0x08`: `[0x01, 0x01, 0x00]`)
-        let _ = fap_call(ch, cache, idx, 0x05, &[0x01, 0x03, 0x05], DEFAULT_TIMEOUT_MS);
+        let _ = fap_call(
+            ch,
+            cache,
+            idx,
+            0x05,
+            &[0x01, 0x03, 0x05],
+            DEFAULT_TIMEOUT_MS,
+        );
         let _ = fap_call(ch, cache, idx, 0x08, &[0x01, 0x01, 0x00], 200);
 
         let params: [u8; 16] = match effect {
@@ -191,12 +203,8 @@ pub fn set_lighting(
                     0,
                     0,
                 ],
-                RgbEffectKind::Cycle => {
-                    [zone, 0x03, 0, 0, 0, 0, 0, p_hi, p_lo, bright, 0, 0, 0]
-                }
-                RgbEffectKind::Wave => {
-                    [zone, 0x04, 0, 0, 0, 0, p_lo, 0x01, bright, p_hi, 0, 0, 0]
-                }
+                RgbEffectKind::Cycle => [zone, 0x03, 0, 0, 0, 0, 0, p_hi, p_lo, bright, 0, 0, 0],
+                RgbEffectKind::Wave => [zone, 0x04, 0, 0, 0, 0, p_lo, 0x01, bright, p_hi, 0, 0, 0],
             };
             fap_call(ch, cache, idx, 0x03, &params, DEFAULT_TIMEOUT_MS)?;
         }
@@ -223,11 +231,16 @@ pub fn set_lighting(
     Ok(LightingProtocol::Backlight1982)
 }
 
+fn onboard_index(ch: &mut dyn HidppChannel, cache: &mut FeatureCache) -> Result<u8, HidppError> {
+    resolve_feature(ch, cache, FEAT_ONBOARD_PROFILES)
+        .or_else(|_| resolve_feature(ch, cache, FEAT_ONBOARD_PROFILES_V2))
+}
+
 pub fn query_onboard_profiles(
     ch: &mut dyn HidppChannel,
     cache: &mut FeatureCache,
 ) -> Option<OnboardProfileState> {
-    let idx = resolve_feature(ch, cache, FEAT_ONBOARD_PROFILES).ok()?;
+    let idx = onboard_index(ch, cache).ok()?;
     let desc = fap_call(ch, cache, idx, 0x00, &[], DEFAULT_TIMEOUT_MS).ok()?;
     let slot_count = desc.payload.get(3).copied().unwrap_or(3).clamp(1, 5);
     let mode_byte = fap_call(ch, cache, idx, 0x02, &[], DEFAULT_TIMEOUT_MS)
@@ -258,7 +271,7 @@ pub fn set_onboard_mode_and_slot(
     mode: OnboardMode,
     slot: u8,
 ) -> Result<(), HidppError> {
-    let idx = resolve_feature(ch, cache, FEAT_ONBOARD_PROFILES)?;
+    let idx = onboard_index(ch, cache)?;
     let mode_byte = match mode {
         OnboardMode::OnboardMemory => 0x01,
         OnboardMode::SoftwareControl => 0x02,
@@ -266,9 +279,36 @@ pub fn set_onboard_mode_and_slot(
     fap_call(ch, cache, idx, 0x01, &[mode_byte], DEFAULT_TIMEOUT_MS)?;
     if mode == OnboardMode::OnboardMemory {
         let clamped_slot = slot.max(1);
-        let _ = fap_call(ch, cache, idx, 0x03, &[0x00, clamped_slot], DEFAULT_TIMEOUT_MS);
+        let _ = fap_call(
+            ch,
+            cache,
+            idx,
+            0x03,
+            &[0x00, clamped_slot],
+            DEFAULT_TIMEOUT_MS,
+        );
     }
     Ok(())
+}
+
+fn game_masks(
+    ch: &mut dyn HidppChannel,
+    cache: &mut FeatureCache,
+) -> Result<(u8, u8, u8), HidppError> {
+    let idx = resolve_feature(ch, cache, FEAT_KEYBOARD_DISABLE_KEYS)?;
+    let mut read_mask = |func| {
+        fap_call(ch, cache, idx, func, &[], DEFAULT_TIMEOUT_MS)?
+            .payload
+            .first()
+            .copied()
+            .ok_or_else(|| HidppError::MalformedPacket("Missing keyboard mask".into()))
+    };
+    // Only change supported GUI and Menu bits, preserving unrelated settings.
+    let supported = read_mask(0)? & (0x10 | 0x08);
+    if supported == 0 {
+        return Err(HidppError::FeatureNotSupported(FEAT_KEYBOARD_DISABLE_KEYS));
+    }
+    Ok((idx, supported, read_mask(1)?))
 }
 
 pub fn query_keyboard_features(
@@ -292,6 +332,8 @@ pub fn query_keyboard_features(
 
     if resolve_feature(ch, cache, FEAT_DISABLE_KEYS).is_ok() {
         game_mode_enabled = Some(false);
+    } else if let Ok((_, supported, current)) = game_masks(ch, cache) {
+        game_mode_enabled = Some(current & supported == supported);
     }
 
     if fn_inverted.is_none() && game_mode_enabled.is_none() {
@@ -325,15 +367,115 @@ pub fn set_game_mode(
     cache: &mut FeatureCache,
     enabled: bool,
 ) -> Result<(), HidppError> {
-    let idx = resolve_feature(ch, cache, FEAT_DISABLE_KEYS)?;
+    let idx = match resolve_feature(ch, cache, FEAT_DISABLE_KEYS) {
+        Ok(idx) => idx,
+        Err(HidppError::FeatureNotSupported(_)) => {
+            let (idx, supported, current) = game_masks(ch, cache)?;
+            let mask = if enabled {
+                current | supported
+            } else {
+                current & !supported
+            };
+            fap_call(ch, cache, idx, 2, &[mask], DEFAULT_TIMEOUT_MS)?;
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
     if enabled {
         // Disable Left GUI (0xE3), Right GUI (0xE7), and Application/Menu (0x65)
-        fap_call(ch, cache, idx, 0x01, &[0xE3, 0xE7, 0x65], DEFAULT_TIMEOUT_MS)?;
+        fap_call(
+            ch,
+            cache,
+            idx,
+            0x01,
+            &[0xE3, 0xE7, 0x65],
+            DEFAULT_TIMEOUT_MS,
+        )?;
     } else {
         // Function 0x03 (`disableAllKeys` / clear disabled list) or Function 0x02 (`enableKeys`)
         if fap_call(ch, cache, idx, 0x03, &[], DEFAULT_TIMEOUT_MS).is_err() {
-            fap_call(ch, cache, idx, 0x02, &[0xE3, 0xE7, 0x65], DEFAULT_TIMEOUT_MS)?;
+            fap_call(
+                ch,
+                cache,
+                idx,
+                0x02,
+                &[0xE3, 0xE7, 0x65],
+                DEFAULT_TIMEOUT_MS,
+            )?;
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hid::protocol::HidppPacket;
+
+    struct Keyboard {
+        supported: u8,
+        disabled: u8,
+    }
+    impl HidppChannel for Keyboard {
+        fn channel_id(&self) -> &str {
+            "keyboard"
+        }
+        fn supports_short_reports(&self) -> bool {
+            false
+        }
+        fn drain_notifications(&mut self) -> Vec<HidppPacket> {
+            vec![]
+        }
+        fn transact(&mut self, req: &HidppPacket, _: u32) -> Result<HidppPacket, HidppError> {
+            let value = match (req.sub_id, req.function_id()) {
+                (0, 0) => match &req.payload[..2] {
+                    [0x45, 0x21] => 7,
+                    [0x81, 0x01] => 8,
+                    _ => 0,
+                },
+                (7, 0) => self.supported,
+                (7, 1) => self.disabled,
+                (7, 2) => {
+                    self.disabled = req.payload[0];
+                    0
+                }
+                (8, 0 | 1 | 2 | 4) => 2,
+                _ => panic!("unexpected keyboard request"),
+            };
+            Ok(HidppPacket::new_long(1, req.sub_id, req.address, &[value]))
+        }
+    }
+    #[test]
+    fn game_mode_fallback_preserves_other_bits() {
+        for supported in [0x18, 0x10, 0x08] {
+            let mut ch = Keyboard {
+                supported,
+                disabled: 1,
+            };
+            let mut cache = FeatureCache::new(1, (2, 0));
+            for enabled in [true, false] {
+                set_game_mode(&mut ch, &mut cache, enabled).unwrap();
+                assert_eq!(ch.disabled, if enabled { supported | 1 } else { 1 });
+                assert_eq!(
+                    query_keyboard_features(&mut ch, &mut cache)
+                        .unwrap()
+                        .game_mode_enabled,
+                    Some(enabled)
+                );
+            }
+        }
+    }
+    #[test]
+    fn onboard_v2_fallback() {
+        let mut ch = Keyboard {
+            supported: 0,
+            disabled: 0,
+        };
+        let mut cache = FeatureCache::new(1, (2, 0));
+        assert_eq!(
+            query_onboard_profiles(&mut ch, &mut cache).unwrap().mode,
+            OnboardMode::SoftwareControl
+        );
+        set_onboard_mode_and_slot(&mut ch, &mut cache, OnboardMode::SoftwareControl, 1).unwrap();
+    }
 }

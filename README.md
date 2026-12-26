@@ -2,7 +2,7 @@
 
 A featherweight, zero-Electron Windows alternative to Logitech G HUB and Logi Options+. LogiFeather targets **under 10 MB of private working set in the tray**. Actual memory use depends on connected devices and whether the control window is open.
 
-The Archytas Studio interface pairs an obsidian background with cobalt controls. Open the Control Deck from the tray to inspect devices. The eight-slice Actions Ring puts shortcuts around the pointer.
+The interface pairs a dark obsidian background with electric cobalt controls. Open the Control Deck from the tray to inspect devices. The eight-slice Actions Ring puts shortcuts around the pointer.
 
 ## Getting started
 
@@ -17,10 +17,13 @@ If the device is busy, exit other utilities that control the same receiver and r
 | Connection | HID++ 1.0 and 2.0 over Windows HID, plus native WinRT Bluetooth LE direct GATT |
 | Battery | Unified Battery, legacy status and voltage reports, BLE battery percentage |
 | Pointer | DPI stages, report rate, high-resolution scrolling, MagSpeed SmartShift and thumbwheel direction |
-| MX Master 4 | Haptic feedback and Actions Ring shortcuts |
-| G515 and G Pro | RGB effects, onboard profiles and keyboard settings when exposed |
+| MX Master 4 | Separate thumb action button and Haptic Sense Panel bindings, haptic feedback and Actions Ring shortcuts |
+| G305 LIGHTSPEED | Receiver detection, battery readings and pointer settings when exposed |
+| G515 LIGHTSPEED TKL and G Pro Mechanical | RGB effects, onboard profiles and keyboard settings when exposed |
 | Easy-Switch | Select a paired host. A host change can disconnect the current PC. |
-| Remapping | Per-app profiles, four-way gestures, media controls, key chords and text macros |
+| Remapping | Per-app profiles, four-way gestures, media controls, key chords, text and timed macros |
+
+Live checks confirmed the MX Master 4 over Logi Bolt and the G515 LIGHTSPEED TKL over LIGHTSPEED. The G Pro Mechanical and G305 are also in the device catalog. LogiFeather probes other HID++ 1.0 and 2.0 devices for available features, including over BLE GATT on compatible devices.
 
 ## Command line
 
@@ -38,7 +41,7 @@ The default file is `%APPDATA%\LogiFeather\config.toml`. Use a writable director
 | --- | --- |
 | `[general]` | Startup, polling interval (90 seconds), battery alerts (15%), remapping and visual effects |
 | `[devices."<device ID>"]` | Optional DPI, report rate, scroll, haptic, lighting, keyboard and profile overrides |
-| `[global_bindings.<trigger>]` | One action per trigger, including `mouse_back`, `gesture_button`, `haptic_panel`, `"cid:0x00c3"` and `"g_key:1"` |
+| `[global_bindings.<trigger>]` | One action per trigger, including `mouse_back`, `gesture_button`, `action_button`, `haptic_panel`, `"cid:0x00c3"` and `"g_key:1"` |
 | `[[app_profiles]]` | Executable names, enabled state, optional DPI, bindings and optional ring override |
 | `[[actions_ring]]` | Exactly eight entries with a label, subtitle and action |
 
@@ -58,6 +61,25 @@ action = "prev_tab"
 ```
 
 By default, tapping the gesture button opens Task View. Hold and move left or right to switch desktops, up to maximize, or down to show the desktop. Release to execute. The default threshold is 38 pixels when using cursor movement. Supported devices can supply raw motion instead.
+
+### Shortcuts and timed macros
+
+In builds with interactive shortcut recording, select a binding in the Control Deck, start recording and press the key combination you want to assign. For a sequence of actions, edit the TOML file.
+
+This example copies selected text, waits 150 ms and pastes it. On an MX Master 4, it changes the thumb action button without changing the Haptic Sense Panel. Replace any existing table for the same trigger.
+
+```toml
+[global_bindings.action_button]
+kind = "macro_sequence"
+name = "Copy and paste"
+steps = [
+    { step = "key_tap", modifiers = ["ctrl"], key = "C" },
+    { step = "delay_ms", ms = 150 },
+    { step = "key_tap", modifiers = ["ctrl"], key = "V" },
+]
+```
+
+Use `key_down` and `key_up` with a `key` field to hold and release a key, or `{ step = "text", text = "Hello" }` to type text. Each run executes up to 64 steps, waits at most 5,000 ms in total and releases keys still held by the sequence. Timed macros run in the background. Input goes to the focused window, even if the focus changes during a delay.
 
 ## Privacy and device safety
 

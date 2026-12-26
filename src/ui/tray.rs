@@ -20,8 +20,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::AppConfig;
 use crate::types::{DeviceSnapshot, HardwareCommand, RgbEffectKind, WheelMode};
+use crate::ui::canvas::point_in_polygon;
 use crate::ui::theme::{
-    LOGO_CENTER_BODY, LOGO_LEFT_WING, LOGO_RIGHT_WING, LOGO_VIEWBOX_H, LOGO_VIEWBOX_W,
+    FEATHER_LOWER_VANE, FEATHER_QUILL_STEM, FEATHER_UPPER_VANE, FEATHER_VIEWBOX,
 };
 
 pub const WM_TRAY_CALLBACK: u32 = 0x8000 + 41;
@@ -53,7 +54,7 @@ pub struct SystemTray {
 
 impl SystemTray {
     pub fn new(hwnd: HWND, snapshots: &[DeviceSnapshot]) -> Self {
-        let icon = render_archytas_tray_icon(snapshots);
+        let icon = render_feather_tray_icon(snapshots);
         let mut tray = Self {
             hwnd,
             current_icon: icon,
@@ -65,7 +66,7 @@ impl SystemTray {
     }
 
     pub fn update(&mut self, snapshots: &[DeviceSnapshot], config: &AppConfig) {
-        let new_icon = render_archytas_tray_icon(snapshots);
+        let new_icon = render_feather_tray_icon(snapshots);
         let old_icon = self.current_icon;
         self.current_icon = new_icon;
         self.add_or_update(snapshots);
@@ -251,7 +252,7 @@ pub fn show_tray_context_menu(
                         if dev.lighting.is_some() {
                             push_item(
                                 MF_STRING,
-                                "   Lighting: Archytas Cobalt (#0047FF)",
+                                "   Lighting: Electric Cobalt (#0047FF)",
                                 Some(TrayMenuAction::SaveLighting {
                                     device_id: dev.id.clone(),
                                     effect: RgbEffectKind::Static,
@@ -418,9 +419,9 @@ pub fn build_tray_tooltip(snapshots: &[DeviceSnapshot]) -> String {
     joined.chars().take(124).collect()
 }
 
-/// Software-rasterizes a crisp 32x32 4x4-supersampled Archytas Studio tray icon (`HICON`)
-/// featuring the 3-facet Archytas origami mark on an obsidian squircle + a live battery bar.
-pub fn render_archytas_tray_icon(snapshots: &[DeviceSnapshot]) -> HICON {
+/// Software-rasterizes a crisp 32x32 4x4-supersampled LogiFeather tray icon (`HICON`)
+/// featuring a minimal feather glyph on an obsidian squircle + a live battery status bar.
+pub fn render_feather_tray_icon(snapshots: &[DeviceSnapshot]) -> HICON {
     const SIZE: usize = 32;
     let mut bgra = [0u8; SIZE * SIZE * 4];
 
@@ -456,11 +457,10 @@ pub fn render_archytas_tray_icon(snapshots: &[DeviceSnapshot]) -> HICON {
         (0x5B, 0x8C, 0xFF, 0.45)
     };
 
-    // Map Archytas origami mark (`1738 x 508`) into `(3.5..28.5, 8.5..16.2)` inside the 32x32 icon
-    let logo_x = 3.5f32;
-    let logo_w = 25.0f32;
-    let logo_h = logo_w * (LOGO_VIEWBOX_H / LOGO_VIEWBOX_W);
-    let logo_y = 8.2f32;
+    let mark_x = 8.0f32;
+    let mark_y = 4.2f32;
+    let mark_sz = 16.0f32;
+    let (stem_a, stem_b) = FEATHER_QUILL_STEM;
 
     for py in 0..SIZE {
         for px in 0..SIZE {
@@ -488,31 +488,32 @@ pub fn render_archytas_tray_icon(snapshots: &[DeviceSnapshot]) -> HICON {
                     };
 
                     // Top cobalt accent hairline glow
-                    if !is_border && fy < 4.0 && fx > 7.0 && fx < 25.0 {
+                    if !is_border && fy < 3.6 && fx > 7.5 && fx < 24.5 {
                         r = 0x00;
                         g = 0x47;
                         b = 0xFF;
                     }
 
-                    // Archytas 3-facet silver origami mark
-                    let lx = ((fx - logo_x) / logo_w) * LOGO_VIEWBOX_W;
-                    let ly = ((fy - logo_y) / logo_h) * LOGO_VIEWBOX_H;
-                    if point_in_poly(lx, ly, LOGO_LEFT_WING) {
-                        r = 0xF5;
-                        g = 0xF7;
-                        b = 0xFC;
-                    } else if point_in_poly(lx, ly, LOGO_CENTER_BODY) {
-                        r = 0xD6;
-                        g = 0xDE;
-                        b = 0xED;
-                    } else if point_in_poly(lx, ly, LOGO_RIGHT_WING) {
-                        r = 0x5B;
-                        g = 0x8C;
-                        b = 0xFF;
+                    // Original LogiFeather feather glyph (`24x24` normalized coordinates)
+                    let lx = ((fx - mark_x) / mark_sz) * FEATHER_VIEWBOX;
+                    let ly = ((fy - mark_y) / mark_sz) * FEATHER_VIEWBOX;
+                    if (0.0..=FEATHER_VIEWBOX).contains(&lx) && (0.0..=FEATHER_VIEWBOX).contains(&ly)
+                    {
+                        if point_in_polygon(lx, ly, FEATHER_UPPER_VANE)
+                            || dist_to_seg(lx, ly, stem_a, stem_b) <= 0.85
+                        {
+                            r = 0xF5;
+                            g = 0xF5;
+                            b = 0xF7;
+                        } else if point_in_polygon(lx, ly, FEATHER_LOWER_VANE) {
+                            r = 0x5B;
+                            g = 0x8C;
+                            b = 0xFF;
+                        }
                     }
 
-                    // Bottom battery indicator pill (`x: 5..27`, `y: 22.5..26.0`)
-                    if inside_rounded_rect(fx, fy, 5.0, 22.2, 22.0, 3.6, 1.8) {
+                    // Bottom battery indicator pill (`x: 5..27`, `y: 22.8..26.4`)
+                    if inside_rounded_rect(fx, fy, 5.0, 22.8, 22.0, 3.6, 1.8) {
                         let fill_w = (22.0 * fill_frac).max(3.2);
                         if fx <= 5.0 + fill_w {
                             r = bar_r;
@@ -616,18 +617,12 @@ fn inside_rounded_rect(px: f32, py: f32, x: f32, y: f32, w: f32, h: f32, r: f32)
     (dx * dx + dy * dy) <= (r * r)
 }
 
-fn point_in_poly(x: f32, y: f32, poly: &[(f32, f32)]) -> bool {
-    let mut inside = false;
-    let mut j = poly.len() - 1;
-    for i in 0..poly.len() {
-        let (xi, yi) = poly[i];
-        let (xj, yj) = poly[j];
-        let intersect =
-            ((yi > y) != (yj > y)) && (x < (xj - xi) * (y - yi) / ((yj - yi) + 1e-6) + xi);
-        if intersect {
-            inside = !inside;
-        }
-        j = i;
-    }
-    inside
+fn dist_to_seg(px: f32, py: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
+    let vx = b.0 - a.0;
+    let vy = b.1 - a.1;
+    let len_sq = (vx * vx + vy * vy).max(1e-5);
+    let t = (((px - a.0) * vx + (py - a.1) * vy) / len_sq).clamp(0.0, 1.0);
+    let dx = px - (a.0 + t * vx);
+    let dy = py - (a.1 + t * vy);
+    (dx * dx + dy * dy).sqrt()
 }

@@ -118,6 +118,7 @@ const TRIGGERS: &[(LogicalTrigger, &str)] = &[
     (LogicalTrigger::MouseMiddle, "mouse_middle"),
     (LogicalTrigger::GestureButton, "gesture_button"),
     (LogicalTrigger::SmartShiftButton, "smartshift_button"),
+    (LogicalTrigger::ActionButton, "action_button"),
     (LogicalTrigger::HapticPanel, "haptic_panel"),
     (LogicalTrigger::ThumbwheelLeft, "thumbwheel_left"),
     (LogicalTrigger::ThumbwheelRight, "thumbwheel_right"),
@@ -413,6 +414,28 @@ mod tests {
         for key in ["cid:0x10000", "g_key:256", "other"] {
             assert_eq!(key_to_trigger(key), None);
         }
+    }
+    #[test]
+    fn action_button_macro_roundtrip() {
+        let config: AppConfig = toml::from_str(
+            r#"
+            [global_bindings.action_button]
+            kind = "macro_sequence"
+            name = "Example"
+            steps = [
+                { step = "key_down", key = "ctrl" },
+                { step = "key_tap", key = "a" },
+                { step = "key_up", key = "ctrl" },
+                { step = "delay_ms", ms = 100 },
+                { step = "text", text = "hello" },
+            ]
+        "#,
+        )
+        .unwrap();
+        let action = config.resolve_binding(ActionButton, None).unwrap();
+        assert_eq!(action.short_label(), "Macro: Example");
+        let parsed: AppConfig = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        assert_eq!(parsed.resolve_binding(ActionButton, None), Some(action));
     }
     #[test]
     fn profile_precedence() {

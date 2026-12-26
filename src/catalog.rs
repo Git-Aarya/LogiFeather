@@ -309,7 +309,9 @@ pub fn lookup_cid_name(cid: u16) -> &'static str {
         0x56 => "Forward",
         0xc3 => "Gesture Button",
         0xc4 => "Wheel Mode Shift",
-        0xd7 => "Action/Gesture Panel",
+        0xd0..=0xd6 => "Programmable Media Key",
+        0xd7 => "Thumb Action Button",
+        0xe0..=0xeb => "Programmable Function Key",
         0xfd => "DPI Switch",
         0x1a0..=0x1af => "Haptic Sense Panel",
         0x6e..=0x79 => [
@@ -328,7 +330,8 @@ pub fn cid_to_logical_trigger(cid: u16) -> Option<LogicalTrigger> {
         0x56 => MouseForward,
         0xc3 => GestureButton,
         0xc4 => SmartShiftButton,
-        0xd7 | 0x1a0..=0x1af => HapticPanel,
+        0xd7 => ActionButton,
+        0x1a0..=0x1af => HapticPanel,
         0xfd => DpiButton,
         0x6e..=0x79 => GKey((cid - 0x6e + 1) as u8),
         _ => HidppCid(cid),
@@ -391,6 +394,20 @@ mod tests {
     }
     #[test]
     fn controls() {
+        assert_eq!(
+            cid_to_logical_trigger(0xd7),
+            Some(LogicalTrigger::ActionButton)
+        );
+        assert_eq!(
+            cid_to_logical_trigger(0x1a0),
+            Some(LogicalTrigger::HapticPanel)
+        );
+        for cid in (0xd0..=0xd6).chain(0xe0..=0xeb) {
+            assert_eq!(
+                cid_to_logical_trigger(cid),
+                Some(LogicalTrigger::HidppCid(cid))
+            );
+        }
         assert_eq!(lookup_cid_name(0x79), "G12");
         assert_eq!(cid_to_logical_trigger(0x6e), Some(LogicalTrigger::GKey(1)));
         assert_eq!(

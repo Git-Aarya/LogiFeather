@@ -6,7 +6,7 @@ All notable changes to this project are listed in this file. The format follows 
 
 ## [1.0.0] - 2026-12-26
 
-First release.
+First release. Detection, battery level and feature discovery are confirmed on real hardware with an MX Master 4 and a G515 LIGHTSPEED TKL. Most other functions and models have only been tested with simulated devices, so please [report how your device works](https://github.com/Git-Aarya/LogiFeather/issues/new?template=device_support.yml).
 
 ### Added
 

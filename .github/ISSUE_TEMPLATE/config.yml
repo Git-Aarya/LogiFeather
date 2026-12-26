@@ -1,5 +1,8 @@
 blank_issues_enabled: false
 contact_links:
+  - name: Ask a question
+    url: https://github.com/Git-Aarya/LogiFeather/discussions
+    about: Get help, share your setup or talk about ideas.
   - name: Report a security problem
     url: https://github.com/Git-Aarya/LogiFeather/security/advisories/new
     about: Report vulnerabilities privately instead of opening a public issue.

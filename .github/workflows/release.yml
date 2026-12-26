@@ -25,6 +25,13 @@ jobs:
         run: |
           $version = [regex]::Match((Get-Content -Raw Cargo.toml), '(?m)^version = "([^"]+)"').Groups[1].Value
           if ($env:GITHUB_REF_NAME -ne "v$version") { throw "Tag $env:GITHUB_REF_NAME does not match version $version" }
+      - name: Take the release notes from CHANGELOG.md
+        run: |
+          $version = [regex]::Escape($env:GITHUB_REF_NAME.TrimStart('v'))
+          $changelog = (Get-Content -Raw CHANGELOG.md) -replace "`r", ''
+          $notes = [regex]::Match($changelog, "(?ms)^## \[$version\][^\n]*\n(.*?)(?=^## \[|^\[[^\]]+\]: |\z)").Groups[1].Value.Trim()
+          if (-not $notes) { throw "CHANGELOG.md has no section for $env:GITHUB_REF_NAME" }
+          Set-Content -LiteralPath release-notes.md -Value $notes -Encoding utf8
       - name: Set up Rust for Windows x64
         run: |
           rustup toolchain install "$env:RUST_VERSION-x86_64-pc-windows-msvc" --profile minimal --component clippy --no-self-update
@@ -46,6 +53,7 @@ jobs:
           path: |
             logifeather-windows-x64.exe
             logifeather-windows-x64.exe.sha256
+            release-notes.md
           if-no-files-found: error
 
   release:
@@ -61,4 +69,4 @@ jobs:
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$env:GITHUB_REF_NAME" --repo "$env:GITHUB_REPOSITORY" --verify-tag --title "LogiFeather $env:GITHUB_REF_NAME" --generate-notes logifeather-windows-x64.exe logifeather-windows-x64.exe.sha256
+        run: gh release create "$env:GITHUB_REF_NAME" --repo "$env:GITHUB_REPOSITORY" --verify-tag --title "LogiFeather $env:GITHUB_REF_NAME" --notes-file release-notes.md logifeather-windows-x64.exe logifeather-windows-x64.exe.sha256

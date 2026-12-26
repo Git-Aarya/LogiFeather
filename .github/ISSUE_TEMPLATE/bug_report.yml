@@ -1,0 +1,95 @@
+name: Bug report
+description: Something does not work as it should
+title: "[Bug]: "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please search the [existing issues](https://github.com/Git-Aarya/LogiFeather/issues?q=is%3Aissue) first.
+
+        Do not attach your settings file as it is. It can contain device serial numbers and the shared key of Flow.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Also say what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open Sensitivity & Scroll
+        2. Select stage 3
+        3. ...
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Sensitivity & Scroll
+        - Assignments & G-Shift
+        - Onboard Memory
+        - LIGHTSYNC & Keys
+        - Smart Actions
+        - Actions Ring
+        - App Profiles
+        - Pairing, Flow & Settings
+        - Tray, startup or notifications
+        - Device detection or battery
+        - Something else
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Device
+      placeholder: MX Master 4
+    validations:
+      required: true
+  - type: dropdown
+    id: connection
+    attributes:
+      label: Connection
+      options:
+        - Logi Bolt receiver
+        - LIGHTSPEED receiver
+        - Unifying or Nano receiver
+        - Bluetooth
+        - USB cable
+        - Not related to a connection
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: LogiFeather version
+      description: Shown under Pairing, Flow & Settings and in the output of `--status`.
+      placeholder: 1.0.0
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      description: Run `winver` to see it. Add the display scaling if the problem is about the window.
+      placeholder: Windows 11 25H2, 125%
+    validations:
+      required: true
+  - type: checkboxes
+    id: other-software
+    attributes:
+      label: Other software
+      description: Two programs that control the same device can disturb each other.
+      options:
+        - label: The problem also happens while G HUB, Logi Options+ and Onboard Memory Manager are closed.
+  - type: textarea
+    id: status
+    attributes:
+      label: Output of `--status`
+      description: "Run this in PowerShell: `.\\logifeather-windows-x64.exe --status | Out-String`"
+      render: text

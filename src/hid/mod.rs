@@ -1120,15 +1120,13 @@ impl HardwareEngine {
                     });
                 }
             }
-            mouse::FEAT_THUMBWHEEL => {
-                if pkt.function_id() == 0x00 && pkt.payload.len() >= 2 {
-                    let rot = i16::from_be_bytes([pkt.payload[0], pkt.payload[1]]);
-                    if rot != 0 {
-                        events.push(DeviceEvent::ThumbwheelEvent {
-                            device_id: dev.snapshot.id.clone(),
-                            rotation: rot,
-                        });
-                    }
+            mouse::FEAT_THUMBWHEEL if pkt.function_id() == 0x00 && pkt.payload.len() >= 2 => {
+                let rot = i16::from_be_bytes([pkt.payload[0], pkt.payload[1]]);
+                if rot != 0 {
+                    events.push(DeviceEvent::ThumbwheelEvent {
+                        device_id: dev.snapshot.id.clone(),
+                        rotation: rot,
+                    });
                 }
             }
             _ => {}

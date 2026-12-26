@@ -1,0 +1,85 @@
+name: Device support
+description: Add a Logitech device, or report which functions work on yours
+title: "[Device]: "
+labels: [device support]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Devices that are missing from the catalog are still probed for the HID++ features they report. This form helps to give them the right name, drawing and buttons.
+
+        Close G HUB, Logi Options+ and Onboard Memory Manager first, connect the device and move it so that it is awake.
+  - type: input
+    id: model
+    attributes:
+      label: Exact model name
+      description: As printed on the device or the box, including the region or revision if there is one.
+      placeholder: G502 X LIGHTSPEED
+    validations:
+      required: true
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Kind of device
+      options:
+        - Mouse
+        - Trackball
+        - Keyboard
+        - Receiver
+        - Other
+    validations:
+      required: true
+  - type: dropdown
+    id: connection
+    attributes:
+      label: Tested connections
+      multiple: true
+      options:
+        - Logi Bolt receiver
+        - LIGHTSPEED receiver
+        - Unifying or Nano receiver
+        - Bluetooth
+        - USB cable
+    validations:
+      required: true
+  - type: textarea
+    id: status
+    attributes:
+      label: Output of `--status`
+      description: |
+        Run this in PowerShell, once for each connection you can test:
+        `.\logifeather-windows-x64.exe --status | Out-String`
+        The output contains model names, product IDs and settings, but no serial numbers.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: ids
+    attributes:
+      label: Product ID (PID) or wireless product ID (WPID)
+      description: |
+        Shown as `pid=` and `wpid=` in the output above. If the device is not listed at all, open Device Manager, then Details > Hardware Ids. The PID follows `PID_`.
+      placeholder: PID 0xC095, WPID 0x409A
+    validations:
+      required: true
+  - type: textarea
+    id: works
+    attributes:
+      label: What works and what does not?
+      placeholder: |
+        Battery level: correct
+        DPI stages: work
+        Lighting: no effect
+    validations:
+      required: true
+  - type: textarea
+    id: buttons
+    attributes:
+      label: Buttons
+      description: Name the buttons that are missing or in the wrong place in the drawing. A photo from above helps.
+  - type: checkboxes
+    id: help
+    attributes:
+      label: Testing
+      options:
+        - label: I can test a build with changes for this device.

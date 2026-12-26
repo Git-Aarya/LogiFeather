@@ -1,0 +1,40 @@
+name: Feature request
+description: Suggest a new function or an improvement
+title: "[Feature]: "
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What do you want to do?
+      description: Describe the task or the problem, not only the solution.
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: How should it work?
+    validations:
+      required: true
+  - type: dropdown
+    id: existing
+    attributes:
+      label: Does other software do this already?
+      options:
+        - "No"
+        - Logitech G HUB
+        - Logi Options+
+        - Onboard Memory Manager
+        - Other software
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Device
+      description: If the function depends on a certain device.
+      placeholder: MX Master 4
+  - type: markdown
+    attributes:
+      value: |
+        Firmware updates, functions that need administrator rights, and functions that send data to a server are outside the scope of LogiFeather.

@@ -112,8 +112,8 @@ pub fn decode_reprog_notification(
     match function_id {
         0x00 => {
             let mut cids = Vec::new();
-            for pair in payload.chunks_exact(2).take(4) {
-                let cid = u16::from_be_bytes([pair[0], pair[1]]);
+            for &pair in payload.as_chunks().0.iter().take(4) {
+                let cid = u16::from_be_bytes(pair);
                 if cid != 0 {
                     cids.push(cid);
                 }

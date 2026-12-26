@@ -119,8 +119,8 @@ pub fn parse_dpi_list_payload(
     explicit_list: &mut Vec<u16>,
 ) {
     let mut vals = Vec::new();
-    for pair in bytes.chunks_exact(2) {
-        let v = u16::from_be_bytes([pair[0], pair[1]]);
+    for &pair in bytes.as_chunks().0 {
+        let v = u16::from_be_bytes(pair);
         if v == 0 {
             break;
         }

@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="320" viewBox="0 0 1280 320" role="img" aria-labelledby="title desc">
+  <title id="title">LogiFeather</title>
+  <desc id="desc">A feather next to the name LogiFeather, above a pointer speed ruler with five stages.</desc>
+  <rect width="1280" height="320" rx="24" fill="#0F1013"/>
+  <rect x="1" y="1" width="1278" height="318" rx="23" fill="none" stroke="#23252B" stroke-width="2"/>
+  <g transform="translate(88 44) scale(7)">
+    <path fill="#F5F5F7" d="M4.2 17.6 6.8 10.2 13.2 4.4 21.8 2 16.6 9.2 10.2 14.8Z"/>
+    <path fill="#5B8CFF" d="M6.4 18.4 11.4 15 17.2 9.8 20.4 6.2 17.6 13.4 12.2 18Z"/>
+    <path stroke="#F5F5F7" stroke-width="1.1" stroke-linecap="round" d="M2.4 21.6 14.6 9.4"/>
+  </g>
+  <g font-family="'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif">
+    <text x="304" y="136" font-size="84" font-weight="700" letter-spacing="-1.5" fill="#F5F5F7">LogiFeather</text>
+    <text x="308" y="188" font-size="28" fill="#A1A1A6">Settings for Logitech mice and keyboards in one small Windows app</text>
+  </g>
+  <g stroke-linecap="round">
+    <path stroke="#23252B" stroke-width="6" d="M96 256H1184"/>
+    <path stroke="#0047FF" stroke-width="6" d="M96 256H470"/>
+  </g>
+  <g fill="#0047FF" stroke="#F5F5F7" stroke-width="4">
+    <circle cx="232" cy="256" r="11"/>
+    <circle cx="470" cy="256" r="26" fill-opacity=".28" stroke="none"/>
+    <circle cx="470" cy="256" r="15"/>
+    <circle cx="640" cy="256" r="11"/>
+    <circle cx="845" cy="256" r="11"/>
+    <circle cx="1050" cy="256" r="11"/>
+  </g>
+</svg>

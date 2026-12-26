@@ -512,9 +512,9 @@ impl SoftwareCanvas {
                     prev = point;
                 }
                 crossings.sort_unstable_by(f32::total_cmp);
-                for pair in crossings.chunks_exact(2) {
-                    let a = pair[0].clamp(0.0, coverage.len() as f32);
-                    let b = pair[1].clamp(0.0, coverage.len() as f32);
+                for &[a, b] in crossings.as_chunks().0 {
+                    let a = a.clamp(0.0, coverage.len() as f32);
+                    let b = b.clamp(0.0, coverage.len() as f32);
                     let last = (b.ceil() as usize).min(coverage.len());
                     for (i, c) in coverage[..last].iter_mut().enumerate().skip(a as usize) {
                         let overlap = b.min(i as f32 + 1.0) - a.max(i as f32);

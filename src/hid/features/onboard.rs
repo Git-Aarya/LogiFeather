@@ -159,9 +159,8 @@ impl Layout {
             }
         }
         let words = |a: usize, b: usize| {
-            d[a..b]
-                .chunks_exact(2)
-                .map(|x| u16::from_le_bytes([x[0], x[1]]))
+            let (pairs, _) = d[a..b].as_chunks();
+            pairs.iter().map(|&x| u16::from_le_bytes(x))
         };
         let name = String::from_utf16_lossy(
             &words(160, 208)
@@ -226,14 +225,15 @@ impl Layout {
         }
         if p.dpi_stages != old.dpi_stages {
             d[3..13].fill(0);
-            for (b, v) in d[3..13].chunks_exact_mut(2).zip(&p.dpi_stages) {
-                b.copy_from_slice(&v.to_le_bytes());
+            for (b, v) in d[3..13].as_chunks_mut().0.iter_mut().zip(&p.dpi_stages) {
+                *b = v.to_le_bytes();
             }
         }
         if p.name != old.name {
             d[160..208].fill(0);
-            for (b, v) in d[160..208].chunks_exact_mut(2).zip(p.name.encode_utf16()) {
-                b.copy_from_slice(&v.to_le_bytes());
+            let (pairs, _) = d[160..208].as_chunks_mut();
+            for (b, v) in pairs.iter_mut().zip(p.name.encode_utf16()) {
+                *b = v.to_le_bytes();
             }
         }
         for m in &p.button_mappings {
@@ -339,7 +339,7 @@ impl Flash<'_> {
             6,
             &[0, id as u8, 0, 0, (new.len() >> 8) as u8, new.len() as u8],
         )?;
-        for chunk in new.chunks_exact(16) {
+        for chunk in new.as_chunks::<16>().0 {
             self.call(7, chunk)?;
         }
         self.call(8, &[])?;
@@ -354,7 +354,7 @@ impl Flash<'_> {
             return Err(invalid());
         }
         let mut seen = Vec::new();
-        for e in d.chunks_exact(4).take(self.layout.count as usize) {
+        for e in d.as_chunks::<4>().0.iter().take(self.layout.count as usize) {
             if e[..2] == [255, 255] {
                 break;
             }
@@ -381,7 +381,12 @@ impl Flash<'_> {
         if e[0] > 1
             || e[1] == 0
             || e[1] >= self.layout.sectors
-            || dir.chunks_exact(4).take(slot as usize).any(|v| v[0] == 255)
+            || dir
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .take(slot as usize)
+                .any(|v| v[0] == 255)
         {
             return Err(invalid());
         }
@@ -439,7 +444,9 @@ pub fn access(
     let writable = dir[0] == 0
         && f.layout.size.is_multiple_of(16)
         && dir
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .take(f.layout.count as usize)
             .take_while(|e| e[0] != 255)
             .any(|e| u16::from_be_bytes([e[0], e[1]]) == active_id);

@@ -749,12 +749,39 @@ impl HardwareEngine {
         }
     }
 
-    /// Polls batteries on all online devices; also wakes/hydrates any previously sleeping slot that came online.
+    fn try_wake_slot(&mut self, idx: usize, ch_idx: usize) -> bool {
+        let snap = &self.devices[idx].snapshot;
+        let slot = snap.device_index;
+        let Ok(proto) = root::ping_protocol(&mut *self.channels[ch_idx], slot, 260) else {
+            return false;
+        };
+        self.devices[idx] = self.hydrate_online_device(
+            ch_idx,
+            slot,
+            proto,
+            snap.product_id,
+            snap.wpid,
+            Some(snap.name.clone()),
+            Some(snap.kind),
+            snap.serial.clone(),
+            snap.transport,
+            None,
+        );
+        true
+    }
+
+    /// Retry sleeping slots at the battery interval in case a link report was lost.
     pub fn poll_batteries(&mut self) -> Vec<DeviceEvent> {
         let mut events = Vec::new();
         let mut any_changed = false;
 
         for idx in 0..self.devices.len() {
+            if self.devices[idx].cache.is_none() {
+                if let Some(ch_idx) = self.devices[idx].channel_idx {
+                    any_changed |= self.try_wake_slot(idx, ch_idx);
+                }
+                continue;
+            }
             let (Some(ch_idx), Some(cache)) = (
                 self.devices[idx].channel_idx,
                 self.devices[idx].cache.as_mut(),
@@ -814,30 +841,8 @@ impl HardwareEngine {
             }) {
                 let new_online = !link_sleep;
                 if new_online && self.devices[dev_pos].cache.is_none() {
-                    // Device just woke up from wireless sleep! Hydrate its full HID++ feature set immediately!
-                    let slot = self.devices[dev_pos].snapshot.device_index;
-                    let pid = self.devices[dev_pos].snapshot.product_id;
-                    let wpid = self.devices[dev_pos].snapshot.wpid;
-                    let prev_name = Some(self.devices[dev_pos].snapshot.name.clone());
-                    let prev_kind = Some(self.devices[dev_pos].snapshot.kind);
-                    let prev_serial = self.devices[dev_pos].snapshot.serial.clone();
-                    let transport = self.devices[dev_pos].snapshot.transport;
-                    if let Ok(proto) = root::ping_protocol(&mut *self.channels[ch_idx], slot, 260) {
-                        self.devices[dev_pos] = self.hydrate_online_device(
-                            ch_idx,
-                            slot,
-                            proto,
-                            pid,
-                            wpid,
-                            prev_name,
-                            prev_kind,
-                            prev_serial,
-                            transport,
-                            None,
-                        );
-                        *snapshots_dirty = true;
-                        return;
-                    }
+                    *snapshots_dirty |= self.try_wake_slot(dev_pos, ch_idx);
+                    return;
                 }
                 if self.devices[dev_pos].snapshot.online != new_online {
                     self.devices[dev_pos].snapshot.online = new_online;

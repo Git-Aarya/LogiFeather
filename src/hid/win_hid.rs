@@ -560,7 +560,7 @@ impl HidppChannel for WinHidChannel {
     fn transact(&mut self, req: &HidppPacket, timeout_ms: u32) -> Result<HidppPacket, HidppError> {
         // Flush stale incoming notifications before sending a new command
         for pkt in self.poll_incoming_once() {
-            if pkt.sw_id() == 0 && self.notifications.len() < 64 {
+            if pkt.is_notification() && self.notifications.len() < 64 {
                 self.notifications.push_back(pkt);
             }
         }
@@ -589,13 +589,18 @@ impl HidppChannel for WinHidChannel {
 
         let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
         loop {
+            // Both pipes have already been drained. Keep notifications that
+            // arrived in the same batch, even after the matching response.
+            let mut response = None;
             for pkt in self.poll_incoming_once() {
                 if let Some(outcome) = classify_response(req, &pkt) {
-                    return outcome.map(|()| pkt);
-                }
-                if pkt.sw_id() == 0 && self.notifications.len() < 64 {
+                    response.get_or_insert_with(|| outcome.map(|()| pkt));
+                } else if pkt.is_notification() && self.notifications.len() < 64 {
                     self.notifications.push_back(pkt);
                 }
+            }
+            if let Some(response) = response {
+                return response;
             }
 
             let now = Instant::now();

@@ -48,3 +48,50 @@ pub fn resolve_feature(
         Ok(idx)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct TestChannel {
+        requests: Vec<HidppPacket>,
+    }
+
+    impl HidppChannel for TestChannel {
+        fn channel_id(&self) -> &str {
+            "test"
+        }
+
+        fn supports_short_reports(&self) -> bool {
+            false
+        }
+
+        fn transact(&mut self, req: &HidppPacket, _: u32) -> Result<HidppPacket, HidppError> {
+            assert_eq!((req.device_index, req.sub_id, req.function_id()), (1, 0, 0));
+            self.requests.push(req.clone());
+            let index = if req.payload[..2] == [0x10, 0x04] { 7 } else { 0 };
+            Ok(HidppPacket::new_long(1, 0, req.address, &[index]))
+        }
+
+        fn drain_notifications(&mut self) -> Vec<HidppPacket> {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn root_lookup_caches_supported_features_in_both_directions() {
+        let mut channel = TestChannel::default();
+        let mut cache = FeatureCache::new(1, (2, 0));
+        for _ in 0..2 {
+            assert_eq!(resolve_feature(&mut channel, &mut cache, 0x1004).unwrap(), 7);
+        }
+        assert_eq!(channel.requests.len(), 1);
+        assert_eq!(cache.get_feature_id(7), Some(0x1004));
+        assert!(matches!(
+            resolve_feature(&mut channel, &mut cache, 0x2201),
+            Err(HidppError::FeatureNotSupported(0x2201))
+        ));
+        assert_eq!(cache.get_feature_id(0), Some(0));
+    }
+}

@@ -144,6 +144,11 @@ impl HidppPacket {
         self.address & 0x0F
     }
 
+    pub fn is_notification(&self) -> bool {
+        // The address in receiver link reports is not a FAP software ID.
+        matches!(self.sub_id, 0x41 | 0x42) || self.sw_id() == 0
+    }
+
     /// Serializes into a standard HID report buffer (`7`, `20`, or `64` bytes).
     pub fn to_hid_bytes(&self) -> Vec<u8> {
         let total_len = match self.report_id {
@@ -407,6 +412,13 @@ impl FeatureCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn link_reports_survive_nonzero_address_nibbles() {
+        assert!(HidppPacket::new_short(1, 0x41, 0x04, &[0, 0, 0]).is_notification());
+        assert!(HidppPacket::new_short(1, 0x42, 0x01, &[0, 0, 0]).is_notification());
+        assert!(!HidppPacket::new_fap(1, 2, 1, 9, &[]).is_notification());
+    }
 
     #[test]
     fn short_packet_roundtrip() {

@@ -1,5 +1,6 @@
 //! Pointer speed, scrolling, power mode and Easy-Switch.
 
+use super::assignments::adjustment_menu;
 use super::*;
 use crate::hid::features::mouse::power_rate;
 use crate::types::{
@@ -55,7 +56,7 @@ impl Studio {
             y = self.dpi_card(ui, device, dpi, (x, y, w));
         }
         let mut columns = Columns::new((x, y, w));
-        if device.smartshift.is_some() || device.hires_scroll.is_some() {
+        if device.smartshift.is_some() || device.hires_scroll.is_some() || device.is_mouse() {
             columns.place(|at| self.wheel_card(ui, device, at));
         }
         if device.report_rate.is_some() || device.sensor.is_some() {
@@ -72,6 +73,9 @@ impl Studio {
         }
         if device.keyboard_features.is_some() {
             columns.place(|at| self.keyboard_card(ui, device, at));
+        }
+        if device.supports_lighting() {
+            columns.place(|at| self.inactivity_card(ui, device, at));
         }
         columns.place(|at| device_card(ui, device, at));
         columns.bottom()
@@ -287,12 +291,26 @@ impl Studio {
                 self.save(&device.id, command);
             }
         }
+        if device.is_mouse() {
+            let speed = self.saved(&device.id).scroll_speed_multiplier.unwrap_or(1);
+            let id = Id("scroll-speed", 0);
+            if let Some(speed) = factor_row(ui, &mut card, id, "Scroll speed", speed) {
+                self.edit_device(&device.id, move |d| d.scroll_speed_multiplier = Some(speed));
+            }
+            let mice = self.data.snapshots.iter().filter(|d| d.online && d.is_mouse());
+            if mice.count() > 1 {
+                let text = "Scroll speed only works while a single mouse is connected, because \
+                            Windows does not tell them apart.";
+                ui.note(&mut card, text);
+            }
+        }
         ui.end_card(card)
     }
 
     fn thumbwheel_card(&mut self, ui: &mut Ui, device: &DeviceSnapshot, (x, y, w): At) -> f32 {
         let mut card = ui.card(Id("thumbwheel", 0), x, y, w, "Thumbwheel");
-        let mode = self.saved(&device.id).thumbwheel_mode.unwrap_or_default();
+        let saved = self.saved(&device.id);
+        let mode = saved.thumbwheel_mode.unwrap_or_default();
         let modes = ThumbwheelMode::all();
         let chosen = ui.select_row(
             &mut card,
@@ -308,6 +326,22 @@ impl Studio {
         }
         if mode == ThumbwheelMode::Custom {
             ui.note(&mut card, "Set the action of each direction under Assignments.");
+        }
+        if mode == ThumbwheelMode::CustomAdjustment {
+            let config = self.data.config.clone();
+            let id = Id("thumbwheel-adjustment", 0);
+            let now = saved.thumbwheel_adjustment_id.as_deref();
+            if let Some(chosen) = adjustment_menu(ui, &mut card, id, &config, now) {
+                self.edit_device(&device.id, |d| d.thumbwheel_adjustment_id = Some(chosen));
+            }
+        }
+        // Plain scrolling keeps the speed that the wheel reports.
+        if !matches!(mode, ThumbwheelMode::HorizontalScroll) {
+            let value = saved.thumbwheel_sensitivity.unwrap_or(1);
+            let id = Id("thumbwheel-sensitivity", 0);
+            if let Some(value) = factor_row(ui, &mut card, id, "Sensitivity", value) {
+                self.edit_device(&device.id, move |d| d.thumbwheel_sensitivity = Some(value));
+            }
         }
         if let Some(wheel) = &device.thumbwheel {
             if ui.toggle(&mut card, "Reverse direction", "", wheel.inverted) {
@@ -384,6 +418,14 @@ impl Studio {
         }
         ui.end_card(card)
     }
+}
+
+/// Slider from 1 to 10 for values that multiply what the wheel reports.
+fn factor_row(ui: &mut Ui, card: &mut Card, id: Id, title: &str, value: u8) -> Option<u8> {
+    let show = |v: f32| format!("{v:.0}\u{D7}");
+    let value = f32::from(value.clamp(1, 10));
+    let chosen = ui.slider_row(card, id, title, value, (1.0, 10.0), show)?;
+    Some(chosen.round() as u8)
 }
 
 /// The report rates of a wireless gaming mouse that can trade some of them for battery life.

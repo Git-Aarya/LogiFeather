@@ -17,6 +17,14 @@ const REFRESH: u32 = WM_APP + 1;
 const EXECUTE: u32 = WM_APP + 2;
 const FOREGROUND: u32 = WM_APP + 3;
 const PROFILE: u32 = WM_APP + 4;
+const RESCHEDULE: u32 = WM_APP + 5;
+pub(super) fn reschedule(shared: &Shared) {
+    if let Some(&id) = shared.hook_thread.get() {
+        unsafe {
+            let _ = PostThreadMessageW(id, RESCHEDULE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
 
 pub(super) fn profile_changed(shared: &Shared) {
     if let Some(&id) = shared.hook_thread.get() {
@@ -38,7 +46,7 @@ unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if code < 0
         || !matches!(
             msg,
-            WM_MBUTTONDOWN | WM_MBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP
+            WM_MOUSEWHEEL | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP
         )
     {
         return CallNextHookEx(None, code, w, l);
@@ -46,6 +54,25 @@ unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     let event = &*(l.0 as *const MSLLHOOKSTRUCT);
     if event.dwExtraInfo == SYNTHETIC_EXTRA_INFO {
         return CallNextHookEx(None, code, w, l);
+    }
+    if msg == WM_MOUSEWHEEL {
+        let queued = LOCAL.with(|slot| {
+            let mut local = slot.try_borrow_mut().ok()?;
+            let local = local.as_mut()?;
+            let scale = local.shared.state.try_lock().ok()?.scroll_multiplier();
+            if scale <= 1 {
+                return None;
+            }
+            let delta = i32::from((event.mouseData >> 16) as i16) * scale;
+            PostThreadMessageW(GetCurrentThreadId(), EXECUTE, WPARAM(0), LPARAM(0)).ok()?;
+            local.pending.push_back(Step::Vertical(delta));
+            Some(())
+        });
+        return if queued.is_some() {
+            LRESULT(1)
+        } else {
+            CallNextHookEx(None, code, w, l)
+        };
     }
     let trigger = if matches!(msg, WM_MBUTTONDOWN | WM_MBUTTONUP) {
         LogicalTrigger::MouseMiddle
@@ -273,6 +300,7 @@ impl Worker {
             .spawn(move || {
                 let mut msg = MSG::default();
                 let mut hooks = Hooks::default();
+                let mut timer = 0;
                 LOCAL.with(|s| {
                     *s.borrow_mut() = Some(Local {
                         shared: shared.clone(),
@@ -288,6 +316,26 @@ impl Worker {
                         return;
                     }
                     while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                        if msg.message == RESCHEDULE
+                            || msg.message == REFRESH
+                            || (msg.message == WM_TIMER && timer != 0 && msg.wParam.0 == timer)
+                        {
+                            if timer != 0 {
+                                let _ = KillTimer(None, timer);
+                            }
+                            if msg.message == WM_TIMER {
+                                super::widgets::tick(&shared)
+                            }
+                            timer = shared
+                                .widgets
+                                .lock()
+                                .unwrap()
+                                .next_ms()
+                                .map_or(0, |ms| SetTimer(None, 0, ms, None));
+                            if msg.message != REFRESH {
+                                continue;
+                            }
+                        }
                         match msg.message {
                             REFRESH | FOREGROUND | PROFILE => {
                                 if msg.message != PROFILE {
@@ -296,7 +344,8 @@ impl Worker {
                                 let (buttons, app, keys) = {
                                     let state = shared.state.lock().unwrap();
                                     (
-                                        state.config.has_any_active_software_hook(),
+                                        state.config.has_any_active_software_hook()
+                                            || state.scroll_multiplier() > 1,
                                         state.watches_focus(),
                                         state.needs_keyboard(),
                                     )

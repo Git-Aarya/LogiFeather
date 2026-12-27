@@ -356,6 +356,11 @@ pub enum HapticEvent {
     SmartShiftToggle,
     SmartActionDone,
     LowBattery,
+    AppSwitch,
+    DesktopSwitch,
+    TimerAlarm,
+    ToggleStateChanged,
+    CopyPaste,
 }
 
 /// Uses an explicit flag because an absent TOML value would read back as the enabled default.
@@ -387,6 +392,11 @@ pub struct HapticTriggerConfig {
     pub smartshift_toggle: HapticTrigger,
     pub smart_action_done: HapticTrigger,
     pub low_battery: HapticTrigger,
+    pub app_switch: HapticTrigger,
+    pub desktop_switch: HapticTrigger,
+    pub timer_alarm: HapticTrigger,
+    pub toggle_state_changed: HapticTrigger,
+    pub copy_paste: HapticTrigger,
 }
 
 impl Default for HapticTriggerConfig {
@@ -403,6 +413,11 @@ impl Default for HapticTriggerConfig {
             smartshift_toggle: trigger(false, DampStateChange),
             smart_action_done: trigger(true, Completed),
             low_battery: trigger(false, AngryAlert),
+            app_switch: trigger(false, SubtleCollision),
+            desktop_switch: trigger(false, DampStateChange),
+            timer_alarm: trigger(true, Ringing),
+            toggle_state_changed: trigger(true, SharpStateChange),
+            copy_paste: trigger(false, WhisperCollision),
         }
     }
 }
@@ -420,6 +435,11 @@ impl HapticTriggerConfig {
             HapticEvent::SmartShiftToggle => self.smartshift_toggle,
             HapticEvent::SmartActionDone => self.smart_action_done,
             HapticEvent::LowBattery => self.low_battery,
+            HapticEvent::AppSwitch => self.app_switch,
+            HapticEvent::DesktopSwitch => self.desktop_switch,
+            HapticEvent::TimerAlarm => self.timer_alarm,
+            HapticEvent::ToggleStateChanged => self.toggle_state_changed,
+            HapticEvent::CopyPaste => self.copy_paste,
         };
         trigger.enabled.then_some(trigger.waveform)
     }
@@ -1458,6 +1478,10 @@ pub enum ThumbwheelMode {
     Volume,
     Brightness,
     BrushSize,
+    TimelineScrub,
+    WindowCycle,
+    /// Runs the named `CustomAdjustmentConfig` referenced by `thumbwheel_adjustment_id`.
+    CustomAdjustment,
     /// Runs the `ThumbwheelLeft` / `ThumbwheelRight` bindings.
     Custom,
 }
@@ -1471,6 +1495,9 @@ impl ThumbwheelMode {
             Self::Volume,
             Self::Brightness,
             Self::BrushSize,
+            Self::TimelineScrub,
+            Self::WindowCycle,
+            Self::CustomAdjustment,
             Self::Custom,
         ]
     }
@@ -1483,6 +1510,9 @@ impl ThumbwheelMode {
             Self::Volume => "Volume",
             Self::Brightness => "Brightness",
             Self::BrushSize => "Brush Size",
+            Self::TimelineScrub => "Timeline Scrub",
+            Self::WindowCycle => "Window Cycle",
+            Self::CustomAdjustment => "Custom Adjustment",
             Self::Custom => "Custom",
         }
     }
@@ -1620,6 +1650,10 @@ pub enum SmartActionStep {
         rgb: [u8; 3],
         brightness: u8,
     },
+    /// Runs any universal `RemapAction` inside a Smart Action pipeline.
+    Action {
+        action: Box<RemapAction>,
+    },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1636,6 +1670,10 @@ pub enum SmartActionTrigger {
         #[serde(default)]
         modifiers: Vec<KeyMod>,
         key: String,
+    },
+    /// Runs automatically on a recurring interval while the app is running.
+    IntervalSecs {
+        seconds: u32,
     },
 }
 
@@ -1902,6 +1940,571 @@ impl PluginAction {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipboardAction {
+    Clear,
+    Unformat,
+    Lowercase,
+    Uppercase,
+    TitleCase,
+    ToggleCase,
+    TrimWhitespace,
+    UrlEncode,
+    UrlDecode,
+    HtmlEncode,
+    HtmlDecode,
+    Base64Encode,
+    Base64Decode,
+    FormatJson,
+    PastePlainText,
+}
+
+impl ClipboardAction {
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::Clear,
+            Self::Unformat,
+            Self::PastePlainText,
+            Self::Lowercase,
+            Self::Uppercase,
+            Self::TitleCase,
+            Self::ToggleCase,
+            Self::TrimWhitespace,
+            Self::UrlEncode,
+            Self::UrlDecode,
+            Self::HtmlEncode,
+            Self::HtmlDecode,
+            Self::Base64Encode,
+            Self::Base64Decode,
+            Self::FormatJson,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Clear => "Clear Clipboard",
+            Self::Unformat => "Unformat Clipboard",
+            Self::Lowercase => "Make Clipboard Lowercase",
+            Self::Uppercase => "Make Clipboard UPPERCASE",
+            Self::TitleCase => "Make Clipboard Title Case",
+            Self::ToggleCase => "Toggle Clipboard Case",
+            Self::TrimWhitespace => "Trim Clipboard Whitespace",
+            Self::UrlEncode => "URL Encode Clipboard",
+            Self::UrlDecode => "URL Decode Clipboard",
+            Self::HtmlEncode => "HTML Encode Clipboard",
+            Self::HtmlDecode => "HTML Decode Clipboard",
+            Self::Base64Encode => "Base64 Encode Clipboard",
+            Self::Base64Decode => "Base64 Decode Clipboard",
+            Self::FormatJson => "Pretty-Print JSON Clipboard",
+            Self::PastePlainText => "Paste Plain Text",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DateTimeAction {
+    InsertDate,
+    InsertTime,
+    InsertDateTime,
+    InsertIsoDate,
+    InsertDayOfYear,
+    InsertWeekNumber,
+    InsertMoonPhase,
+    InsertUnixTimestamp,
+}
+
+impl DateTimeAction {
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::InsertDate,
+            Self::InsertTime,
+            Self::InsertDateTime,
+            Self::InsertIsoDate,
+            Self::InsertDayOfYear,
+            Self::InsertWeekNumber,
+            Self::InsertMoonPhase,
+            Self::InsertUnixTimestamp,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::InsertDate => "Insert Date",
+            Self::InsertTime => "Insert Time",
+            Self::InsertDateTime => "Insert Date & Time",
+            Self::InsertIsoDate => "Insert ISO Date",
+            Self::InsertDayOfYear => "Insert Day of Year",
+            Self::InsertWeekNumber => "Insert Week Number",
+            Self::InsertMoonPhase => "Insert Moon Phase",
+            Self::InsertUnixTimestamp => "Insert Unix Timestamp",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "widget", rename_all = "snake_case")]
+pub enum WidgetAction {
+    StopwatchToggle,
+    StopwatchLap,
+    StopwatchReset,
+    TimerStart {
+        seconds: u32,
+        #[serde(default)]
+        label: String,
+    },
+    TimerCancel,
+    BpmTap,
+    Bell {
+        #[serde(default)]
+        tone: u8,
+    },
+}
+
+impl WidgetAction {
+    pub fn label(&self) -> String {
+        match self {
+            Self::StopwatchToggle => "Stopwatch: Start / Pause".to_string(),
+            Self::StopwatchLap => "Stopwatch: Lap".to_string(),
+            Self::StopwatchReset => "Stopwatch: Reset".to_string(),
+            Self::TimerStart { seconds, label } => {
+                if !label.is_empty() {
+                    format!("Timer: {label} ({seconds}s)")
+                } else if *seconds >= 60 && *seconds % 60 == 0 {
+                    format!("Countdown Timer ({}m)", seconds / 60)
+                } else {
+                    format!("Countdown Timer ({seconds}s)")
+                }
+            }
+            Self::TimerCancel => "Cancel Active Timer".to_string(),
+            Self::BpmTap => "Beats Per Minute (Tap Tempo)".to_string(),
+            Self::Bell { .. } => "Ring Bell / Chime".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowsSettingPage {
+    Home,
+    Display,
+    NightLight,
+    Sound,
+    VolumeMixer,
+    Bluetooth,
+    Wifi,
+    Vpn,
+    AirplaneMode,
+    Ethernet,
+    BatterySaver,
+    PowerSleep,
+    Colors,
+    Background,
+    Taskbar,
+    Notifications,
+    FocusAssist,
+    PrivacyMicrophone,
+    PrivacyCamera,
+    InstalledApps,
+    StartupApps,
+    DefaultApps,
+    WindowsUpdate,
+    GameMode,
+    Magnifier,
+    ColorFilters,
+    Clipboard,
+    DateTime,
+    RegionLanguage,
+    Storage,
+    About,
+    Printers,
+    Mouse,
+    Typing,
+    Multitasking,
+    LockScreen,
+    Accounts,
+    Developers,
+    Custom(String),
+}
+
+impl WindowsSettingPage {
+    pub fn builtins() -> &'static [Self] {
+        &[
+            Self::Home,
+            Self::Display,
+            Self::NightLight,
+            Self::Sound,
+            Self::VolumeMixer,
+            Self::Bluetooth,
+            Self::Wifi,
+            Self::Vpn,
+            Self::AirplaneMode,
+            Self::Ethernet,
+            Self::BatterySaver,
+            Self::PowerSleep,
+            Self::Colors,
+            Self::Background,
+            Self::Taskbar,
+            Self::Notifications,
+            Self::FocusAssist,
+            Self::PrivacyMicrophone,
+            Self::PrivacyCamera,
+            Self::InstalledApps,
+            Self::StartupApps,
+            Self::DefaultApps,
+            Self::WindowsUpdate,
+            Self::GameMode,
+            Self::Magnifier,
+            Self::ColorFilters,
+            Self::Clipboard,
+            Self::DateTime,
+            Self::RegionLanguage,
+            Self::Storage,
+            Self::About,
+            Self::Printers,
+            Self::Mouse,
+            Self::Typing,
+            Self::Multitasking,
+            Self::LockScreen,
+            Self::Accounts,
+            Self::Developers,
+        ]
+    }
+
+    pub fn uri(&self) -> String {
+        match self {
+            Self::Home => "ms-settings:".to_string(),
+            Self::Display => "ms-settings:display".to_string(),
+            Self::NightLight => "ms-settings:nightlight".to_string(),
+            Self::Sound => "ms-settings:sound".to_string(),
+            Self::VolumeMixer => "ms-settings:apps-volume".to_string(),
+            Self::Bluetooth => "ms-settings:bluetooth".to_string(),
+            Self::Wifi => "ms-settings:network-wifi".to_string(),
+            Self::Vpn => "ms-settings:network-vpn".to_string(),
+            Self::AirplaneMode => "ms-settings:network-airplanemode".to_string(),
+            Self::Ethernet => "ms-settings:network-ethernet".to_string(),
+            Self::BatterySaver => "ms-settings:batterysaver".to_string(),
+            Self::PowerSleep => "ms-settings:powersleep".to_string(),
+            Self::Colors => "ms-settings:colors".to_string(),
+            Self::Background => "ms-settings:personalization-background".to_string(),
+            Self::Taskbar => "ms-settings:taskbar".to_string(),
+            Self::Notifications => "ms-settings:notifications".to_string(),
+            Self::FocusAssist => "ms-settings:quiethours".to_string(),
+            Self::PrivacyMicrophone => "ms-settings:privacy-microphone".to_string(),
+            Self::PrivacyCamera => "ms-settings:privacy-webcam".to_string(),
+            Self::InstalledApps => "ms-settings:appsfeatures".to_string(),
+            Self::StartupApps => "ms-settings:startupapps".to_string(),
+            Self::DefaultApps => "ms-settings:defaultapps".to_string(),
+            Self::WindowsUpdate => "ms-settings:windowsupdate".to_string(),
+            Self::GameMode => "ms-settings:gaming-gamemode".to_string(),
+            Self::Magnifier => "ms-settings:easeofaccess-magnifier".to_string(),
+            Self::ColorFilters => "ms-settings:easeofaccess-colorfilter".to_string(),
+            Self::Clipboard => "ms-settings:clipboard".to_string(),
+            Self::DateTime => "ms-settings:dateandtime".to_string(),
+            Self::RegionLanguage => "ms-settings:regionlanguage".to_string(),
+            Self::Storage => "ms-settings:storagesense".to_string(),
+            Self::About => "ms-settings:about".to_string(),
+            Self::Printers => "ms-settings:printers".to_string(),
+            Self::Mouse => "ms-settings:mousetouchpad".to_string(),
+            Self::Typing => "ms-settings:typing".to_string(),
+            Self::Multitasking => "ms-settings:multitasking".to_string(),
+            Self::LockScreen => "ms-settings:lockscreen".to_string(),
+            Self::Accounts => "ms-settings:yourinfo".to_string(),
+            Self::Developers => "ms-settings:developers".to_string(),
+            Self::Custom(uri) => {
+                if uri.starts_with("ms-settings:") {
+                    uri.clone()
+                } else {
+                    format!("ms-settings:{uri}")
+                }
+            }
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Self::Home => "Settings: Home".to_string(),
+            Self::Display => "Settings: Display".to_string(),
+            Self::NightLight => "Settings: Night Light".to_string(),
+            Self::Sound => "Settings: Sound".to_string(),
+            Self::VolumeMixer => "Settings: App Volume Mixer".to_string(),
+            Self::Bluetooth => "Settings: Bluetooth".to_string(),
+            Self::Wifi => "Settings: Wi-Fi".to_string(),
+            Self::Vpn => "Settings: VPN".to_string(),
+            Self::AirplaneMode => "Settings: Airplane Mode".to_string(),
+            Self::Ethernet => "Settings: Ethernet".to_string(),
+            Self::BatterySaver => "Settings: Battery Saver".to_string(),
+            Self::PowerSleep => "Settings: Power & Sleep".to_string(),
+            Self::Colors => "Settings: Colors & Theme".to_string(),
+            Self::Background => "Settings: Background".to_string(),
+            Self::Taskbar => "Settings: Taskbar".to_string(),
+            Self::Notifications => "Settings: Notifications".to_string(),
+            Self::FocusAssist => "Settings: Focus Assist".to_string(),
+            Self::PrivacyMicrophone => "Settings: Microphone Privacy".to_string(),
+            Self::PrivacyCamera => "Settings: Camera Privacy".to_string(),
+            Self::InstalledApps => "Settings: Installed Apps".to_string(),
+            Self::StartupApps => "Settings: Startup Apps".to_string(),
+            Self::DefaultApps => "Settings: Default Apps".to_string(),
+            Self::WindowsUpdate => "Settings: Windows Update".to_string(),
+            Self::GameMode => "Settings: Windows Game Mode".to_string(),
+            Self::Magnifier => "Settings: Magnifier".to_string(),
+            Self::ColorFilters => "Settings: Color Filters".to_string(),
+            Self::Clipboard => "Settings: Clipboard".to_string(),
+            Self::DateTime => "Settings: Date & Time".to_string(),
+            Self::RegionLanguage => "Settings: Region & Language".to_string(),
+            Self::Storage => "Settings: Storage".to_string(),
+            Self::About => "Settings: System About".to_string(),
+            Self::Printers => "Settings: Printers & Scanners".to_string(),
+            Self::Mouse => "Settings: Mouse & Touchpad".to_string(),
+            Self::Typing => "Settings: Typing".to_string(),
+            Self::Multitasking => "Settings: Multitasking".to_string(),
+            Self::LockScreen => "Settings: Lock Screen".to_string(),
+            Self::Accounts => "Settings: Accounts".to_string(),
+            Self::Developers => "Settings: For Developers".to_string(),
+            Self::Custom(uri) => format!("Settings: {uri}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemControlAction {
+    BrightnessUp,
+    BrightnessDown,
+    BrightnessSet(u8),
+    BrightnessReset,
+    VolumeSet(u8),
+    AppVolumeUp,
+    AppVolumeDown,
+    AppVolumeMute,
+    SwitchAudioOutput,
+    ToggleDarkMode,
+    PowerPlanBalanced,
+    PowerPlanHighPerformance,
+    PowerPlanPowerSaver,
+    DisplayOff,
+    Sleep,
+    Hibernate,
+    SignOut,
+    Restart,
+    Shutdown,
+    EmptyRecycleBin,
+    ActivateMenuBar,
+    WindowAlwaysOnTop,
+    WindowCenter,
+    WindowClose,
+    MoveWindowNextMonitor,
+    MinimizeAllOthers,
+    OpenRunDialog,
+    OpenWindowsSearch,
+    OpenMagnifier,
+    OpenQuickSettings,
+    OpenWidgets,
+    OpenGameBar,
+    OpenTaskManager,
+    OpenTerminal,
+    OpenDesktopFolder,
+    SwitchKeyboardLayout,
+}
+
+impl SystemControlAction {
+    pub fn label(self) -> String {
+        match self {
+            Self::BrightnessUp => "Screen Brightness Up".to_string(),
+            Self::BrightnessDown => "Screen Brightness Down".to_string(),
+            Self::BrightnessSet(v) => format!("Set Brightness {v}%"),
+            Self::BrightnessReset => "Reset Screen Brightness".to_string(),
+            Self::VolumeSet(v) => format!("Set System Volume {v}%"),
+            Self::AppVolumeUp => "Active App Volume Up".to_string(),
+            Self::AppVolumeDown => "Active App Volume Down".to_string(),
+            Self::AppVolumeMute => "Mute Active App".to_string(),
+            Self::SwitchAudioOutput => "Switch Audio Output Device".to_string(),
+            Self::ToggleDarkMode => "Toggle Dark / Light Mode".to_string(),
+            Self::PowerPlanBalanced => "Power Plan: Balanced".to_string(),
+            Self::PowerPlanHighPerformance => "Power Plan: High Performance".to_string(),
+            Self::PowerPlanPowerSaver => "Power Plan: Power Saver".to_string(),
+            Self::DisplayOff => "Turn Display Off".to_string(),
+            Self::Sleep => "Sleep PC".to_string(),
+            Self::Hibernate => "Hibernate PC".to_string(),
+            Self::SignOut => "Sign Out".to_string(),
+            Self::Restart => "Restart PC".to_string(),
+            Self::Shutdown => "Shut Down PC".to_string(),
+            Self::EmptyRecycleBin => "Empty Recycle Bin".to_string(),
+            Self::ActivateMenuBar => "Activate Menu Bar".to_string(),
+            Self::WindowAlwaysOnTop => "Pin Window Always On Top".to_string(),
+            Self::WindowCenter => "Center Active Window".to_string(),
+            Self::WindowClose => "Close Active Window".to_string(),
+            Self::MoveWindowNextMonitor => "Move Window to Next Monitor".to_string(),
+            Self::MinimizeAllOthers => "Minimize Other Windows".to_string(),
+            Self::OpenRunDialog => "Windows Run (Win+R)".to_string(),
+            Self::OpenWindowsSearch => "Windows Search (Win+S)".to_string(),
+            Self::OpenMagnifier => "Magnifier (Win+=)".to_string(),
+            Self::OpenQuickSettings => "Quick Settings (Win+A)".to_string(),
+            Self::OpenWidgets => "Windows Widgets (Win+W)".to_string(),
+            Self::OpenGameBar => "Game Bar (Win+G)".to_string(),
+            Self::OpenTaskManager => "Task Manager".to_string(),
+            Self::OpenTerminal => "Windows Terminal".to_string(),
+            Self::OpenDesktopFolder => "Open Desktop Folder".to_string(),
+            Self::SwitchKeyboardLayout => "Switch Keyboard Layout".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "ai_action", rename_all = "snake_case")]
+pub enum AiPromptAction {
+    OpenAssistant,
+    SummarizeClipboard,
+    RewriteClipboard,
+    FixGrammarClipboard,
+    ExplainCodeClipboard,
+    TranslateClipboard { language: String },
+    CustomPrompt { prompt: String },
+}
+
+impl AiPromptAction {
+    pub fn label(&self) -> String {
+        match self {
+            Self::OpenAssistant => "AI Assistant: Open".to_string(),
+            Self::SummarizeClipboard => "AI: Summarize Clipboard".to_string(),
+            Self::RewriteClipboard => "AI: Rewrite Clipboard".to_string(),
+            Self::FixGrammarClipboard => "AI: Fix Grammar".to_string(),
+            Self::ExplainCodeClipboard => "AI: Explain Code".to_string(),
+            Self::TranslateClipboard { language } => format!("AI: Translate to {language}"),
+            Self::CustomPrompt { prompt } => {
+                let short: String = prompt.chars().take(18).collect();
+                format!("AI: {short}")
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MouseMoveMode {
+    #[default]
+    Relative,
+    Absolute,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClickCount {
+    #[default]
+    Single,
+    Double,
+    Triple,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HttpMethod {
+    #[default]
+    Post,
+    Get,
+    Put,
+    Patch,
+    Delete,
+}
+
+impl HttpMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Post => "POST",
+            Self::Put => "PUT",
+            Self::Patch => "PATCH",
+            Self::Delete => "DELETE",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MultiToggleState {
+    pub label: String,
+    #[serde(default)]
+    pub icon: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent_rgb: Option<[u8; 3]>,
+    pub action: RemapAction,
+}
+
+impl Default for MultiToggleState {
+    fn default() -> Self {
+        Self {
+            label: "State".to_string(),
+            icon: String::new(),
+            accent_rgb: None,
+            action: RemapAction::Passthrough,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomAdjustmentConfig {
+    pub id: String,
+    pub name: String,
+    pub cw_action: Box<RemapAction>,
+    pub ccw_action: Box<RemapAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub press_action: Option<Box<RemapAction>>,
+}
+
+impl Default for CustomAdjustmentConfig {
+    fn default() -> Self {
+        Self {
+            id: "custom-dial".to_string(),
+            name: "Custom Adjustment".to_string(),
+            cw_action: Box::new(RemapAction::Media {
+                action: MediaAction::VolumeUp,
+            }),
+            ccw_action: Box::new(RemapAction::Media {
+                action: MediaAction::VolumeDown,
+            }),
+            press_action: Some(Box::new(RemapAction::Media {
+                action: MediaAction::VolumeMute,
+            })),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GameModePreset {
+    pub name: String,
+    pub disabled_keys: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiEndpointConfig {
+    /// Web assistant URL opened by `OpenAssistant` (supports `{{clipboard}}`).
+    pub chat_url: String,
+    /// Optional JSON chat completions endpoint for direct clipboard AI actions.
+    pub api_url: String,
+    /// Model identifier sent to `api_url`.
+    pub model: String,
+    /// Environment variable holding the bearer token for `api_url` (never stored in config).
+    pub api_key_env: String,
+    /// Optional system instruction prepended to clipboard AI actions.
+    pub system_prompt: String,
+}
+
+impl Default for AiEndpointConfig {
+    fn default() -> Self {
+        Self {
+            chat_url: String::new(),
+            api_url: String::new(),
+            model: String::new(),
+            api_key_env: "AI_API_KEY".to_string(),
+            system_prompt: "Respond concisely with only the requested result.".to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RemapAction {
@@ -1973,6 +2576,110 @@ pub enum RemapAction {
         dial: RingDialKind,
         step: i8,
     },
+    Clipboard {
+        action: ClipboardAction,
+    },
+    DateTime {
+        action: DateTimeAction,
+    },
+    Widget {
+        action: WidgetAction,
+    },
+    WindowsSetting {
+        page: WindowsSettingPage,
+    },
+    SystemControl {
+        action: SystemControlAction,
+    },
+    OpenPath {
+        path: String,
+    },
+    PlaySound {
+        #[serde(default)]
+        path: String,
+    },
+    MouseClick {
+        button: MouseButtonKind,
+        #[serde(default)]
+        clicks: ClickCount,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        x: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        y: Option<i32>,
+    },
+    MouseScrollAction {
+        #[serde(default)]
+        dx: i16,
+        #[serde(default)]
+        dy: i16,
+    },
+    MouseMove {
+        #[serde(default)]
+        mode: MouseMoveMode,
+        x: i32,
+        y: i32,
+    },
+    PasteUnicode {
+        codepoint: u32,
+    },
+    RunShell {
+        command: String,
+        /// `"powershell"`, `"cmd"`, or executable path.
+        #[serde(default = "default_shell_kind")]
+        shell: String,
+        #[serde(default = "default_true_flag")]
+        hidden: bool,
+        #[serde(default)]
+        copy_output: bool,
+    },
+    HttpWebhook {
+        #[serde(default)]
+        method: HttpMethod,
+        url: String,
+        #[serde(default)]
+        body: String,
+        #[serde(default)]
+        copy_response: bool,
+    },
+    AiAction {
+        action: AiPromptAction,
+    },
+    MultiAction {
+        #[serde(default)]
+        name: String,
+        steps: Vec<RemapAction>,
+        #[serde(default)]
+        delay_ms: u32,
+    },
+    MultiToggle {
+        id: String,
+        #[serde(default)]
+        name: String,
+        states: Vec<MultiToggleState>,
+    },
+    DelayedAction {
+        delay_secs: u32,
+        action: Box<RemapAction>,
+        #[serde(default)]
+        repeat: bool,
+    },
+    CustomAdjustment {
+        id: String,
+        #[serde(default)]
+        step: i8,
+    },
+    ShowToast {
+        title: String,
+        message: String,
+    },
+}
+
+fn default_shell_kind() -> String {
+    "powershell".to_string()
+}
+
+fn default_true_flag() -> bool {
+    true
 }
 
 fn default_gesture_threshold() -> i32 {
@@ -2036,6 +2743,64 @@ impl RemapAction {
                 }
             }
             Self::RingDial { dial, .. } => dial.label().to_string(),
+            Self::Clipboard { action } => action.label().to_string(),
+            Self::DateTime { action } => action.label().to_string(),
+            Self::Widget { action } => action.label(),
+            Self::WindowsSetting { page } => page.label(),
+            Self::SystemControl { action } => action.label(),
+            Self::OpenPath { path } => format!("Open {path}"),
+            Self::PlaySound { path } => {
+                if path.is_empty() {
+                    "Play Sound Chime".to_string()
+                } else {
+                    format!("Play {path}")
+                }
+            }
+            Self::MouseClick { button, clicks, .. } => match clicks {
+                ClickCount::Single => button.label().to_string(),
+                ClickCount::Double => format!("Double {}", button.label()),
+                ClickCount::Triple => format!("Triple {}", button.label()),
+            },
+            Self::MouseScrollAction { dx, dy } => format!("Mouse Scroll ({dx}, {dy})"),
+            Self::MouseMove { mode, x, y } => match mode {
+                MouseMoveMode::Absolute => format!("Move Cursor ({x}, {y})"),
+                MouseMoveMode::Relative => format!("Move Cursor ({x:+}, {y:+})"),
+            },
+            Self::PasteUnicode { codepoint } => match char::from_u32(*codepoint) {
+                Some(ch) => format!("Unicode {ch} (U+{codepoint:04X})"),
+                None => format!("Unicode U+{codepoint:04X}"),
+            },
+            Self::RunShell { command, .. } => {
+                let preview: String = command.chars().take(18).collect();
+                format!("Script: {preview}")
+            }
+            Self::HttpWebhook { method, url, .. } => format!("{} {url}", method.as_str()),
+            Self::AiAction { action } => action.label(),
+            Self::MultiAction { name, steps, .. } => {
+                if !name.is_empty() {
+                    format!("Multi-Action: {name}")
+                } else {
+                    format!("Multi-Action ({} steps)", steps.len())
+                }
+            }
+            Self::MultiToggle { name, states, .. } => {
+                if !name.is_empty() {
+                    format!("Toggle: {name}")
+                } else {
+                    format!("Multi-Toggle ({} states)", states.len())
+                }
+            }
+            Self::DelayedAction {
+                delay_secs, repeat, ..
+            } => {
+                if *repeat {
+                    format!("Repeat Every {delay_secs}s")
+                } else {
+                    format!("Delay {delay_secs}s")
+                }
+            }
+            Self::CustomAdjustment { id, .. } => format!("Adjustment: {id}"),
+            Self::ShowToast { title, .. } => format!("Notify: {title}"),
         }
     }
 }
@@ -2056,6 +2821,9 @@ pub struct ActionsRingSlice {
     /// When set, scrolling the wheel while hovering this bubble adjusts a live dial without closing the ring.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dial: Option<RingDialKind>,
+    /// Optional ID of a `CustomAdjustmentConfig` used when scrolling this bubble.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_adjustment_id: Option<String>,
     /// Ignored while `folder_children` is not empty.
     pub action: RemapAction,
     /// When not empty, the bubble opens a nested ring with up to 9 sub-bubbles.
@@ -2069,7 +2837,7 @@ impl ActionsRingSlice {
     }
 
     pub fn is_dial(&self) -> bool {
-        self.dial.is_some()
+        self.dial.is_some() || self.custom_adjustment_id.is_some()
     }
 }
 

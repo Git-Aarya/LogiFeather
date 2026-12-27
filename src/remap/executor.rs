@@ -24,7 +24,7 @@ use windows::{
 const WHEEL_NOTCH: i32 = 120;
 const BRIGHTNESS_STEP: i32 = 5;
 
-fn mouse_input(data: i32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
+pub(super) fn mouse_input(data: i32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
     INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
@@ -291,7 +291,13 @@ pub(super) fn media_key(action: MediaAction) -> VIRTUAL_KEY {
     }
 }
 
-fn system(action: SysAction) {
+fn system(shared: &Shared, action: SysAction) {
+    if matches!(
+        action,
+        SysAction::VirtualDesktopLeft | SysAction::VirtualDesktopRight
+    ) {
+        haptic(shared, HapticEvent::DesktopSwitch)
+    }
     match system_keys(action) {
         Some(keys) => send(&chord_inputs(keys)),
         None => unsafe {
@@ -307,6 +313,16 @@ pub(super) fn haptic(shared: &Shared, event: HapticEvent) {
         let state = shared.state.lock().unwrap();
         let device = state.targets.haptic.as_ref();
         match device.and_then(|id| state.config.devices.get(id)) {
+            Some(saved)
+                if !matches!(event, HapticEvent::LowBattery | HapticEvent::TimerAlarm)
+                    && saved.haptic_battery_saver_pct > 0
+                    && state
+                        .targets
+                        .haptic_battery
+                        .is_some_and(|pct| pct <= saved.haptic_battery_saver_pct) =>
+            {
+                None
+            }
             Some(saved) => saved.haptic_triggers.waveform_for(event),
             None => HapticTriggerConfig::default().waveform_for(event),
         }
@@ -502,11 +518,14 @@ fn is_web_url(url: &str) -> bool {
 }
 
 /// Opens web addresses only: the shell would run a local path.
-fn open_url(url: &str) {
+pub(super) fn open_url(url: &str) {
     let url = url.trim();
     if !is_web_url(url) {
         return;
     }
+    open_path(url);
+}
+pub(super) fn open_path(url: &str) {
     let url = HSTRING::from(url);
     // Starting a browser can take a while, and the shell wants a COM apartment.
     let _ = std::thread::Builder::new()
@@ -547,7 +566,13 @@ fn thumbwheel_inputs(mode: ThumbwheelMode, steps: i32) -> Vec<INPUT> {
         ThumbwheelMode::Volume => repeat(&[VK_VOLUME_DOWN]),
         ThumbwheelMode::BrushSize if forward => repeat(&[VK_OEM_6]),
         ThumbwheelMode::BrushSize => repeat(&[VK_OEM_4]),
-        ThumbwheelMode::Brightness | ThumbwheelMode::Custom => Vec::new(),
+        ThumbwheelMode::TimelineScrub if forward => repeat(&[VK_RIGHT]),
+        ThumbwheelMode::TimelineScrub => repeat(&[VK_LEFT]),
+        ThumbwheelMode::WindowCycle if forward => repeat(&[VK_MENU, VK_TAB]),
+        ThumbwheelMode::WindowCycle => repeat(&[VK_MENU, VK_SHIFT, VK_TAB]),
+        ThumbwheelMode::Brightness | ThumbwheelMode::Custom | ThumbwheelMode::CustomAdjustment => {
+            Vec::new()
+        }
     }
 }
 
@@ -560,12 +585,12 @@ pub(super) fn thumbwheel(mode: ThumbwheelMode, steps: i32) {
 }
 
 /// Performs the smart action steps that are more than keyboard or mouse input.
-pub(super) fn effect(shared: &Arc<Shared>, step: &SmartActionStep) {
+pub(super) fn effect(shared: &Arc<Shared>, step: &SmartActionStep, depth: u8) {
     use SmartActionStep::*;
     match step {
         LaunchApp { program, args } => launch(program, args),
         OpenUrl { url } => open_url(url),
-        System { action } => system(*action),
+        System { action } => system(shared, *action),
         Device { action } => device(shared, action),
         HapticPulse { waveform } => shared.command(HardwareCommand::PlayHapticWaveform {
             device_id: None,
@@ -577,6 +602,7 @@ pub(super) fn effect(shared: &Arc<Shared>, step: &SmartActionStep) {
             rgb,
             brightness,
         } => set_lighting(shared, *effect, *rgb, *brightness),
+        Action { action } => nested(shared, action, depth + 1),
         _ => {}
     }
 }
@@ -661,14 +687,20 @@ fn dial_inputs(dial: RingDialKind, steps: i32) -> Vec<INPUT> {
 
 /// Runs an action from start to finish, as if its control had been tapped.
 pub(super) fn execute(shared: &Arc<Shared>, action: &RemapAction) {
+    nested(shared, action, 0)
+}
+pub(super) fn nested(shared: &Arc<Shared>, action: &RemapAction, depth: u8) {
+    if depth > 6 {
+        return;
+    }
     use RemapAction::*;
     match action {
         // Holding has no meaning for a tap; `State::apply` handles these for real controls.
         Passthrough | Disabled | GShiftHold | DpiShiftHold => {}
-        Gesture { click, .. } => execute(shared, click),
+        Gesture { click, .. } => nested(shared, click, depth + 1),
         KeyChord { modifiers, key } => tap(modifiers, key, &[], send),
         Media { action } => send(&chord_inputs(&[media_key(*action)])),
-        System { action } => system(*action),
+        System { action } => system(shared, *action),
         TextMacro { text } => type_text(text, send),
         MacroSequence { steps, .. } => {
             let steps = &steps[..steps.len().min(MAX_STEPS)];
@@ -683,7 +715,7 @@ pub(super) fn execute(shared: &Arc<Shared>, action: &RemapAction) {
         }
         SmartAction { id } => {
             if let Some(action) = shared.smart_action(id) {
-                smart::start(shared, None, action)
+                smart::start_nested(shared, None, action, depth + 1)
             }
         }
         LaunchCommand { program, args } => launch(program, args),
@@ -739,6 +771,7 @@ pub(super) fn execute(shared: &Arc<Shared>, action: &RemapAction) {
             }
         }
         RingDial { .. } => {}
+        _ => super::actions_v4::run(shared, action, depth),
     }
 }
 

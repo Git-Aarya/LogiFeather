@@ -738,6 +738,18 @@ impl AppController {
     }
 
     fn on_ring_dial(&mut self) {
+        if let Some((id, step)) = self
+            .actions_ring
+            .as_mut()
+            .and_then(|r| r.take_custom_dial_step())
+        {
+            self.ring_haptic(HapticEvent::DialNotch);
+            if !self.ring_is_preview {
+                self.remap_engine
+                    .execute_action(&RemapAction::CustomAdjustment { id, step })
+            }
+            return;
+        }
         let step = self.actions_ring.as_mut().and_then(|r| r.take_dial_step());
         let Some((dial, step)) = step else {
             return;
@@ -790,6 +802,7 @@ impl AppController {
                 } => {
                     if let Some(d) = self.snapshots.iter_mut().find(|d| d.id == device_id) {
                         d.battery = Some(battery);
+ self.remap_engine.update_snapshots(&self.snapshots);
                     }
                     needs_ui_sync = true;
                 }
@@ -858,6 +871,14 @@ impl AppController {
                         let mut profiles = self.config.app_profiles.iter();
                         profiles.find(|p| p.name == *name)?.lighting
                     });
+                    self.hid_worker
+                        .set_game_override(profile_name.as_ref().and_then(|name| {
+                            self.config
+                                .app_profiles
+                                .iter()
+                                .find(|p| p.name == *name)?
+                                .game_mode_override
+                        }));
                     self.active_profile_name = profile_name;
                     self.apply_profile(dpi_override, lighting);
                     needs_ui_sync = true;
@@ -867,6 +888,39 @@ impl AppController {
                     center_y,
                     foreground_exe,
                 } => self.toggle_ring((center_x, center_y), foreground_exe.as_deref()),
+                RemapUiEvent::StatusBanner(text) => {
+                    self.set_banner(text);
+                    needs_ui_sync = true;
+                }
+                RemapUiEvent::Toast { title, message } => {
+                    use windows::Win32::UI::Shell::{
+                        Shell_NotifyIconW, NIF_INFO, NIIF_INFO, NIM_MODIFY, NOTIFYICONDATAW,
+                    };
+                    let mut data = NOTIFYICONDATAW {
+                        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                        hWnd: self.hwnd,
+                        uID: 1,
+                        uFlags: NIF_INFO,
+                        dwInfoFlags: NIIF_INFO,
+                        ..Default::default()
+                    };
+                    for (unit, c) in data
+                        .szInfoTitle
+                        .iter_mut()
+                        .take(63)
+                        .zip(title.encode_utf16())
+                    {
+                        *unit = c;
+                    }
+                    for (unit, c) in data.szInfo.iter_mut().take(255).zip(message.encode_utf16()) {
+                        *unit = c;
+                    }
+                    unsafe {
+                        let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+                    }
+                    self.set_banner(format!("{title}: {message}"));
+                    needs_ui_sync = true;
+                }
                 RemapUiEvent::ReleaseActionsRingTrigger => self.on_ring_trigger_released(),
                 RemapUiEvent::HardwareAction(cmd) => {
                     if let HardwareCommand::SetLighting { device_id, .. } = &cmd {
@@ -913,7 +967,18 @@ impl AppController {
                     Err(e) => self.set_banner(e),
                 },
                 DeckEvent::ImportConfig(path) => {
-                    if self.load_config(&path, "The settings were imported") {
+                    use windows::Win32::UI::WindowsAndMessaging::{
+                        MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO,
+                    };
+                    let trusted = unsafe {
+                        MessageBoxW(
+                            self.hwnd,
+                            w!("Imported actions can run commands, send clipboard text to web services, or change system settings automatically. Only import settings from a source you trust. Continue?"),
+                            w!("Import LogiFeather settings"),
+                            MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2,
+                        ) == IDYES
+                    };
+                    if trusted && self.load_config(&path, "The settings were imported") {
                         self.save_config();
                     }
                 }

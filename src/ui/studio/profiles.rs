@@ -1,5 +1,6 @@
 //! Profiles that apply while a certain program is in front.
 
+use super::assignments::adjustment_menu;
 use super::onboard::color_row;
 use super::smart::list_row;
 use super::*;
@@ -285,6 +286,20 @@ impl Studio {
         if let Some(i) = chosen {
             let mode = i.checked_sub(1).map(|i| modes[i]);
             self.edit_profile(move |p| p.thumbwheel_mode = mode);
+        }
+        if now == Some(ThumbwheelMode::CustomAdjustment) {
+            let config = self.data.config.clone();
+            let id = Id("profile-adjustment", 0);
+            let current = profile.thumbwheel_adjustment_id.as_deref();
+            if let Some(chosen) = adjustment_menu(ui, &mut card, id, &config, current) {
+                self.edit_profile(|p| p.thumbwheel_adjustment_id = Some(chosen));
+            }
+        }
+        let control = ui.label(&mut card, "Game Mode", "", 220.0);
+        let states = [("Inherit", None), ("On", Some(true)), ("Off", Some(false))];
+        let options = states.map(|(name, state)| (name, state == profile.game_mode_override));
+        if let Some(i) = ui.segmented(control, &options) {
+            self.edit_profile(move |p| p.game_mode_override = states[i].1);
         }
         let presets = GesturePreset::all();
         let now = profile.gesture_preset;

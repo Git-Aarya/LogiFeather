@@ -1,11 +1,17 @@
+mod actions_v4;
 mod audio;
 mod brightness;
+mod clipboard;
+mod datetime;
 mod executor;
 mod foreground;
+pub(crate) use foreground::fullscreen;
 mod hook;
 mod presets;
 mod recorder;
 mod smart;
+mod web;
+mod widgets;
 
 pub(crate) use executor::{key_name, parse_key_name};
 pub use presets::{gesture_preset_action, smart_action_presets};
@@ -34,6 +40,11 @@ const MAX_WHEEL_STEPS: i32 = 10;
 
 #[derive(Debug, Clone)]
 pub enum RemapUiEvent {
+    StatusBanner(String),
+    Toast {
+        title: String,
+        message: String,
+    },
     ForegroundAppChanged {
         exe_name: String,
         profile_name: Option<String>,
@@ -66,6 +77,7 @@ enum Step {
     Release(Source, RemapAction),
     /// The chosen direction of a gesture.
     Tap(RemapAction),
+    Vertical(i32),
 }
 
 struct Held {
@@ -157,6 +169,8 @@ struct Targets {
     dpi: Option<String>,
     lighting: Option<(String, LightingState)>,
     haptic: Option<String>,
+    haptic_battery: Option<u8>,
+    gaming: BTreeMap<String, bool>,
     game_mode: Option<(String, bool)>,
     /// The mouse that clicks seen by the mouse hook come from, if only one is connected.
     only_mouse: Option<String>,
@@ -212,6 +226,13 @@ impl Targets {
         Self {
             dpi: online().find(|s| s.dpi.is_some()).map(id),
             lighting: online().find_map(|s| Some((id(s), s.lighting.clone()?))),
+            haptic_battery: online()
+                .find(|s| s.haptic.as_ref().is_some_and(|h| h.supported))
+                .and_then(|s| s.battery.as_ref())
+                .map(|b| b.percentage),
+            gaming: online()
+                .filter_map(|s| Some((id(s), s.keyboard_features.as_ref()?.game_mode_enabled?)))
+                .collect(),
             haptic: online()
                 .find(|s| s.haptic.as_ref().is_some_and(|h| h.supported))
                 .map(id),
@@ -258,6 +279,7 @@ enum Output {
     DpiShift(bool),
     /// Horizontal scrolling in wheel units.
     Scroll(i32),
+    Vertical(i32),
     Wheel(ThumbwheelMode, i32),
     Repeat(RemapAction, u32),
 }
@@ -270,11 +292,34 @@ impl State {
             .or_else(|| self.config.matching_app_profile(self.exe.as_deref()?))
     }
 
+    fn scroll_multiplier(&self) -> i32 {
+        if !self.config.general.enable_remapping {
+            return 1;
+        }
+        self.targets
+            .only_mouse
+            .as_ref()
+            .and_then(|id| self.config.devices.get(id))
+            .and_then(|s| s.scroll_speed_multiplier)
+            .unwrap_or(1)
+            .clamp(1, 10)
+            .into()
+    }
     fn watches_focus(&self) -> bool {
         if !self.config.general.enable_remapping {
             return self.config.general.enable_per_app_profiles;
         }
         self.config.general.enable_per_app_profiles
+            || self
+                .targets
+                .haptic
+                .as_ref()
+                .and_then(|id| self.config.devices.get(id))
+                .is_some_and(|s| {
+                    s.haptic_triggers
+                        .waveform_for(HapticEvent::AppSwitch)
+                        .is_some()
+                })
             || self
                 .config
                 .smart_actions
@@ -291,9 +336,17 @@ impl State {
         {
             return Vec::new();
         }
-        self.config.smart_actions.iter().filter(|a|{
- matches!(&a.trigger, SmartActionTrigger::OnAppFocus {exe:name} if name.eq_ignore_ascii_case(exe))
- }).cloned().collect()
+        self.config
+            .smart_actions
+            .iter()
+            .filter(|a| {
+                let SmartActionTrigger::OnAppFocus { exe: name } = &a.trigger else {
+                    return false;
+                };
+                name.eq_ignore_ascii_case(exe)
+            })
+            .cloned()
+            .collect()
     }
     // A low-level hook has no device identifier. Prefer the active profile, then
     // use connected keyboards in snapshot order for each applicable layer.
@@ -309,11 +362,42 @@ impl State {
                     .flat_map(|d| &d.keycontrol),
             )
     }
+    fn keyboard_control(&self, key: Option<u8>) -> Option<RemapAction> {
+        for id in &self.targets.keyboards {
+            let Some(settings) = self.config.devices.get(id) else {
+                continue;
+            };
+            if settings.gshift_trigger_key.is_some()
+                && (key.is_none() || settings.gshift_trigger_key == key)
+            {
+                return Some(RemapAction::GShiftHold);
+            }
+            let Some(keys) = &settings.game_mode_disabled_keys else {
+                continue;
+            };
+            if keys.is_empty() || key.is_some_and(|k| !keys.contains(&k)) {
+                continue;
+            }
+            let active = self
+                .profile()
+                .and_then(|p| p.game_mode_override)
+                .unwrap_or_else(|| {
+                    self.targets.gaming.get(id).copied().or(settings.game_mode) == Some(true)
+                        || settings.game_mode_auto_fullscreen
+                            && (key.is_none() || foreground::fullscreen())
+                });
+            if active {
+                return Some(RemapAction::Disabled);
+            }
+        }
+        None
+    }
     fn needs_keyboard(&self) -> bool {
         if !self.config.general.enable_remapping {
             return false;
         }
-        self.entries().next().is_some()
+        self.keyboard_control(None).is_some()
+            || self.entries().next().is_some()
             || self
                 .config
                 .smart_actions
@@ -323,6 +407,9 @@ impl State {
     fn key_binding(&self, usage: u8, vk: u16, mods: &[KeyMod]) -> Option<RemapAction> {
         if !self.config.general.enable_remapping {
             return None;
+        }
+        if let Some(action) = self.keyboard_control(Some(usage)) {
+            return Some(action);
         }
         for action in &self.config.smart_actions {
             let SmartActionTrigger::Hotkey { modifiers, key } = &action.trigger else {
@@ -375,6 +462,7 @@ impl State {
 
     fn apply(&mut self, step: Step) -> Option<Output> {
         match step {
+            Step::Vertical(amount) => Some(Output::Vertical(amount)),
             Step::Tap(action) => Some(Output::Action(action)),
             Step::Press(source, action) => match action {
                 RemapAction::Passthrough => Some(Output::Mouse(source.1, true)),
@@ -498,7 +586,18 @@ impl State {
             .thumbwheel_mode_in(self.profile(), Some(device))
             // Older configurations bind the wheel without choosing a mode.
             .unwrap_or(ThumbwheelMode::Custom);
+        let saved = self.config.devices.get(device);
         let custom = match mode {
+            ThumbwheelMode::CustomAdjustment => {
+                let id = self
+                    .profile()
+                    .and_then(|p| p.thumbwheel_adjustment_id.as_ref())
+                    .or_else(|| saved?.thumbwheel_adjustment_id.as_ref())?;
+                Some(RemapAction::CustomAdjustment {
+                    id: id.clone(),
+                    step: rotation.signum() as i8,
+                })
+            }
             ThumbwheelMode::Custom => {
                 let trigger = if rotation < 0 {
                     LogicalTrigger::ThumbwheelLeft
@@ -520,7 +619,11 @@ impl State {
         if self.wheel_units.signum() == -rotation.signum() {
             self.wheel_units = 0;
         }
-        self.wheel_units += rotation;
+        self.wheel_units += rotation
+            * saved
+                .and_then(|s| s.thumbwheel_sensitivity)
+                .unwrap_or(1)
+                .clamp(1, 10) as i32;
         let steps = self.wheel_units / scale.units_per_step();
         self.wheel_units %= scale.units_per_step();
         let steps = steps.clamp(-MAX_WHEEL_STEPS, MAX_WHEEL_STEPS);
@@ -532,6 +635,9 @@ impl State {
 }
 
 struct Shared {
+    widgets: Mutex<widgets::Widgets>,
+    stopping: Mutex<bool>,
+    stop_signal: std::sync::Condvar,
     hook_thread: std::sync::OnceLock<u32>,
     state: Mutex<State>,
     runs: smart::Runs,
@@ -539,6 +645,12 @@ struct Shared {
 }
 
 impl Shared {
+    fn banner(&self, msg: String) {
+        (self.callback)(RemapUiEvent::StatusBanner(msg))
+    }
+    fn toast(&self, title: String, message: String) {
+        (self.callback)(RemapUiEvent::Toast { title, message })
+    }
     fn command(&self, command: HardwareCommand) {
         (self.callback)(RemapUiEvent::HardwareAction(command))
     }
@@ -572,6 +684,7 @@ fn dispatch(shared: &Arc<Shared>, output: Output) {
             });
             executor::haptic(shared, HapticEvent::DpiChange);
         }
+        Output::Vertical(amount) => executor::send(&executor::scroll_inputs(0, amount)),
         Output::Scroll(amount) => executor::send(&executor::scroll_inputs(amount, 0)),
         Output::Wheel(mode, steps) => executor::thumbwheel(mode, steps),
     }
@@ -588,6 +701,9 @@ impl RemapEngine {
         F: Fn(RemapUiEvent) + Send + Sync + 'static,
     {
         let shared = Arc::new(Shared {
+            widgets: Default::default(),
+            stopping: Default::default(),
+            stop_signal: Default::default(),
             hook_thread: Default::default(),
             state: Mutex::new(State {
                 config: initial_config,
@@ -596,6 +712,7 @@ impl RemapEngine {
             runs: Default::default(),
             callback: Box::new(callback),
         });
+        widgets::intervals(&shared);
         let worker = hook::Worker::start(shared.clone());
         Self {
             shared,
@@ -614,6 +731,7 @@ impl RemapEngine {
             state.config = config;
             state.reset()
         });
+        widgets::intervals(&self.shared);
         self.shared.runs.cancel_all();
         if let Some(w) = &self.worker {
             w.refresh()
@@ -636,7 +754,17 @@ impl RemapEngine {
                 .iter()
                 .filter(|s| s.online && s.is_keyboard())
                 .map(|s| s.id.as_str()));
-        self.update(|state| state.set_devices(snapshots));
+        let mut changed = changed;
+        self.update(|state| {
+            let needed = state.needs_keyboard();
+            let focus = state.watches_focus();
+            let multiplier = state.scroll_multiplier();
+            let outputs = state.set_devices(snapshots);
+            changed |= multiplier != state.scroll_multiplier()
+                || needed != state.needs_keyboard()
+                || focus != state.watches_focus();
+            outputs
+        });
         if changed {
             if let Some(worker) = &self.worker {
                 worker.refresh();
@@ -702,9 +830,12 @@ impl RemapEngine {
         let Some(worker) = self.worker.take() else {
             return;
         };
+        *self.shared.stopping.lock().unwrap() = true;
+        self.shared.stop_signal.notify_all();
         worker.stop();
         self.update(State::reset);
         self.shared.runs.cancel_all();
+        *self.shared.widgets.lock().unwrap() = Default::default();
         self.shared.runs.wait_until_idle(Duration::from_millis(500));
     }
 }
@@ -856,6 +987,130 @@ mod tests {
         s.config.general.enable_remapping = false;
         assert!(!s.needs_keyboard());
         assert_eq!(s.key_binding(4, 65, &[KeyMod::Ctrl]), None);
+    }
+    #[test]
+    fn nested_actions_stop_at_six_and_timers_cancel() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut config = AppConfig::default();
+        config.general.enable_per_app_profiles = false;
+        let mut engine = RemapEngine::start(config, move |ev| {
+            if let RemapUiEvent::Toast { title, .. } = ev {
+                let _ = tx.send(title);
+            }
+        });
+        let mut action = RemapAction::ShowToast {
+            title: "ready".into(),
+            message: String::new(),
+        };
+        for _ in 0..6 {
+            action = RemapAction::MultiAction {
+                name: String::new(),
+                steps: vec![action],
+                delay_ms: 0,
+            };
+        }
+        engine.execute_action(&action);
+        assert_eq!(rx.try_recv().unwrap(), "ready");
+        engine.execute_action(&RemapAction::MultiAction {
+            name: String::new(),
+            steps: vec![action],
+            delay_ms: 0,
+        });
+        assert!(rx.try_recv().is_err());
+        let tick = RemapAction::DelayedAction {
+            delay_secs: 30,
+            repeat: true,
+            action: Box::new(RemapAction::Disabled),
+        };
+        engine.execute_action(&tick);
+        assert!(engine.shared.widgets.lock().unwrap().next_ms().is_some());
+        engine.execute_action(&tick);
+        assert!(engine.shared.widgets.lock().unwrap().next_ms().is_none());
+        engine.execute_action(&RemapAction::DelayedAction {
+            delay_secs: 0,
+            repeat: false,
+            action: Box::new(RemapAction::ShowToast {
+                title: "timer".into(),
+                message: String::new(),
+            }),
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "timer");
+        engine.shutdown();
+    }
+    #[test]
+    fn interval_trigger_fires_and_disarms() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut config = AppConfig::default();
+        config.general.enable_per_app_profiles = false;
+        config.smart_actions.push(SmartAction {
+            id: "interval".into(),
+            trigger: SmartActionTrigger::IntervalSecs { seconds: 1 },
+            steps: vec![crate::types::SmartActionStep::Action {
+                action: Box::new(RemapAction::ShowToast {
+                    title: "interval".into(),
+                    message: String::new(),
+                }),
+            }],
+            ..Default::default()
+        });
+        let mut engine = RemapEngine::start(config.clone(), move |ev| {
+            if let RemapUiEvent::Toast { title, .. } = ev {
+                let _ = tx.send(title);
+            }
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), "interval");
+        config.smart_actions.clear();
+        engine.update_config(config);
+        assert!(engine.shared.widgets.lock().unwrap().next_ms().is_none());
+        engine.shutdown();
+    }
+    #[test]
+    fn one_profile_can_override_the_device_dial() {
+        let mut state = State::default();
+        let settings = state.config.devices.entry("m".into()).or_default();
+        settings.thumbwheel_mode = Some(ThumbwheelMode::CustomAdjustment);
+        settings.thumbwheel_adjustment_id = Some("base".into());
+        let turn = |id: &str, step| {
+            Some(Output::Repeat(
+                RemapAction::CustomAdjustment {
+                    id: id.into(),
+                    step,
+                },
+                1,
+            ))
+        };
+        assert_eq!(state.wheel_event("m", 7), turn("base", 1));
+        state.config.general.enable_per_app_profiles = true;
+        state.config.app_profiles = vec![AppProfileRule {
+            enabled: true,
+            executables: vec!["app.exe".into()],
+            thumbwheel_adjustment_id: Some("work".into()),
+            ..Default::default()
+        }];
+        state.exe = Some("app.exe".into());
+        assert_eq!(state.wheel_event("m", -7), turn("work", -1));
+    }
+    #[test]
+    fn game_mode_and_shift_trigger() {
+        let mut s = State::default();
+        s.targets.keyboards.push("k".into());
+        let settings = s.config.devices.entry("k".into()).or_default();
+        settings.game_mode_disabled_keys = Some(vec![227]);
+        settings.game_mode = Some(true);
+        settings.gshift_trigger_key = Some(57);
+        assert!(s.needs_keyboard());
+        assert_eq!(s.key_binding(227, 0, &[]), Some(RemapAction::Disabled));
+        assert_eq!(s.key_binding(57, 0, &[]), Some(RemapAction::GShiftHold));
+        assert_eq!(s.key_binding(4, 0, &[]), None);
+        s.config.general.enable_per_app_profiles = true;
+        s.exe = Some("app.exe".into());
+        s.config.app_profiles = vec![AppProfileRule {
+            enabled: true,
+            executables: vec!["app.exe".into()],
+            game_mode_override: Some(false),
+            ..Default::default()
+        }];
+        assert_eq!(s.key_binding(227, 0, &[]), None);
     }
     #[test]
     fn thresholds_and_axes() {

@@ -3,15 +3,18 @@
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
+use super::editor::{duration_row, duration_text, new_toggle_id, steps_are_harmless};
 use super::haptics::WAVEFORMS;
 use super::picker::{
-    chord_text, join_args, split_args, system_actions, toggle_modifier, MEDIA, MODIFIERS,
+    chord_text, join_args, split_args, system_actions, toggle_modifier, Picker, Target, MEDIA,
+    MODIFIERS,
 };
 use super::*;
 use crate::remap::smart_action_presets;
 use crate::types::{
-    HapticWaveform, MacroRepeatMode, MouseButtonKind, PressKind, RgbEffectKind, SmartAction,
-    SmartActionStep, SmartActionTrigger,
+    ClipboardAction, HapticWaveform, MacroRepeatMode, MouseButtonKind, MultiToggleState, PressKind,
+    RgbEffectKind, SmartAction, SmartActionStep, SmartActionTrigger, SystemControlAction,
+    WidgetAction,
 };
 use crate::ui::window::WM_DECK_RECORDED;
 
@@ -70,6 +73,7 @@ fn step_name(step: &SmartActionStep) -> &'static str {
         HapticPulse { .. } => "Vibrate",
         SwitchProfile { .. } => "App profile",
         LightingPreset { .. } => "Lighting",
+        Action { .. } => "Any action",
     }
 }
 
@@ -79,6 +83,9 @@ fn new_steps(config: &AppConfig) -> Vec<SmartActionStep> {
     let key = || String::from("A");
     let profile = config.app_profiles.first().map(|p| p.name.clone());
     let mut steps = vec![
+        Action {
+            action: Box::default(),
+        },
         KeyChord {
             modifiers: vec![KeyMod::Ctrl],
             key: key(),
@@ -149,6 +156,23 @@ fn templates() -> Vec<SmartAction> {
     };
     let focus = |exe: &str| SmartActionTrigger::OnAppFocus { exe: exe.into() };
     let mute = || keys(&[KeyMod::Win, KeyMod::Alt], "K");
+    let run = |action| Action {
+        action: Box::new(action),
+    };
+    let system = |action| run(RemapAction::SystemControl { action });
+    let state = |label: &str, rgb, steps: Vec<RemapAction>| MultiToggleState {
+        label: label.into(),
+        accent_rgb: Some(rgb),
+        action: RemapAction::MultiAction {
+            name: label.into(),
+            steps,
+            delay_ms: 200,
+        },
+        ..Default::default()
+    };
+    let volume = |percent| RemapAction::SystemControl {
+        action: SystemControlAction::VolumeSet(percent),
+    };
     let more = [
         new(
             "Search the Selection",
@@ -231,6 +255,55 @@ fn templates() -> Vec<SmartAction> {
                 vec![light(RgbEffectKind::Static, [0xFF, 0xFF, 0xFF], 20)],
             )
         },
+        new(
+            "Clean Up and Paste",
+            "Editing",
+            vec![
+                run(RemapAction::Clipboard {
+                    action: ClipboardAction::TrimWhitespace,
+                }),
+                DelayMs { ms: 80 },
+                run(RemapAction::Clipboard {
+                    action: ClipboardAction::PastePlainText,
+                }),
+            ],
+        ),
+        new(
+            "Pomodoro 25 min",
+            "Productivity",
+            vec![
+                run(RemapAction::Widget {
+                    action: WidgetAction::TimerStart {
+                        seconds: 25 * 60,
+                        label: "Focus time is over".into(),
+                    },
+                }),
+                run(RemapAction::ShowToast {
+                    title: "Pomodoro".into(),
+                    message: "25 minutes of focus start now.".into(),
+                }),
+            ],
+        ),
+        new(
+            "Dark Mode and Lights",
+            "Lighting",
+            vec![
+                system(SystemControlAction::ToggleDarkMode),
+                light(RgbEffectKind::Static, [0x00, 0x47, 0xFF], 40),
+            ],
+        ),
+        new(
+            "Work or Game",
+            "Productivity",
+            vec![run(RemapAction::MultiToggle {
+                id: new_toggle_id(),
+                name: "Work or Game".into(),
+                states: vec![
+                    state("Game", [0xFF, 0x45, 0x3A], vec![RemapAction::ToggleGameMode, volume(70)]),
+                    state("Work", [0x00, 0x47, 0xFF], vec![RemapAction::ToggleGameMode, volume(30)]),
+                ],
+            })],
+        ),
         SmartAction {
             repeat_mode: MacroRepeatMode::Sequence,
             on_release_steps: vec![mute()],
@@ -256,6 +329,7 @@ fn start_label(action: &SmartAction) -> String {
         SmartActionTrigger::OnAppFocus { exe } => format!("With {exe}"),
         SmartActionTrigger::Hotkey { key, .. } if key.is_empty() => "No shortcut yet".to_owned(),
         SmartActionTrigger::Hotkey { modifiers, key } => chord_text(modifiers, key),
+        SmartActionTrigger::IntervalSecs { seconds } => format!("Every {}", duration_text(*seconds)),
     }
 }
 
@@ -307,6 +381,27 @@ impl Studio {
         });
     }
 
+    /// Stores an action that was chosen for a step, or adds it when there is no such step yet.
+    pub(super) fn set_step_action(&mut self, at: StepRef, action: RemapAction) {
+        let step = SmartActionStep::Action {
+            action: Box::new(action),
+        };
+        self.edit_steps(&at.action, at.on_release, move |steps| {
+            match steps.get_mut(at.index) {
+                Some(slot) => *slot = step,
+                None => steps.push(step),
+            }
+        });
+    }
+
+    fn choose_step_action(&mut self, at: &StepRef, current: &RemapAction) {
+        let title = format!("step {}", at.index + 1);
+        self.stop_recording();
+        self.capture = None;
+        self.picker = Some(Picker::new(Target::Step(at.clone()), &title, current));
+        self.scroll = 0.0;
+    }
+
     pub(super) fn set_step_keys(&mut self, at: StepRef, modifiers: Vec<KeyMod>, key: String) {
         use SmartActionStep::*;
         self.edit_steps(&at.action, at.on_release, move |steps| {
@@ -341,7 +436,7 @@ impl Studio {
         });
     }
 
-    fn start_recording(&mut self, id: &str, on_release: bool) {
+    pub(super) fn start_recording(&mut self, id: &str, on_release: bool) {
         let hwnd = self.hwnd;
         if hwnd == 0 {
             return;
@@ -367,11 +462,22 @@ impl Studio {
         }
     }
 
-    fn add_action(&mut self, mut action: SmartAction) {
-        action.id = free_id(&self.data.config);
-        self.smart_id = Some(action.id.clone());
+    fn add_action(&mut self, mut action: SmartAction) -> String {
+        let id = free_id(&self.data.config);
+        action.id = id.clone();
+        self.smart_id = Some(id.clone());
         self.smart_release = false;
         self.edit(move |config| config.smart_actions.push(action));
+        id
+    }
+
+    /// Adds an action without steps and returns its ID.
+    pub(super) fn new_smart_action(&mut self, name: &str) -> String {
+        self.add_action(SmartAction {
+            name: name.to_owned(),
+            category: "Custom".to_owned(),
+            ..Default::default()
+        })
     }
 
     pub(super) fn smart_page(&mut self, ui: &mut Ui, (x, y, w): At) -> f32 {
@@ -396,11 +502,7 @@ impl Studio {
         let add = RectF::new(row.left, row.top + 6.0, row.right, row.bottom);
         if ui.button(add, "New action", Style::Primary) {
             self.stop_recording();
-            self.add_action(SmartAction {
-                name: "New action".to_owned(),
-                category: "Custom".to_owned(),
-                ..Default::default()
-            });
+            self.new_smart_action("New action");
         }
         let row = list.row(40.0);
         let menu = RectF::new(row.left, row.top + 8.0, row.right, row.bottom);
@@ -466,7 +568,8 @@ impl Studio {
         ui.note(&mut card, hint);
         let row = card.row(34.0);
         let run = RectF::xywh(row.left, row.top + 4.0, 90.0, 28.0);
-        if !action.steps.is_empty() && ui.button(run, "Try it", Style::Normal) {
+        let harmless = !action.steps.is_empty() && steps_are_harmless(config, action, 0);
+        if harmless && ui.button(run, "Try it", Style::Normal) {
             // A repeating action has no button here that could stop it.
             if action.repeat_mode == MacroRepeatMode::Once {
                 let id = action.id.clone();
@@ -500,6 +603,7 @@ impl Studio {
             ("Manual", action.trigger == Manual),
             ("On App Focus", matches!(action.trigger, OnAppFocus { .. })),
             ("Global Hotkey", matches!(action.trigger, Hotkey { .. })),
+            ("On a Timer", matches!(action.trigger, IntervalSecs { .. })),
         ];
         let chosen = ui.segmented(row, &options);
         if let Some(i) = chosen.filter(|i| !options[*i].1) {
@@ -507,6 +611,7 @@ impl Studio {
             let trigger = match i {
                 0 => Manual,
                 1 => OnAppFocus { exe: String::new() },
+                3 => IntervalSecs { seconds: 600 },
                 _ => Hotkey {
                     modifiers: Vec::new(),
                     key: String::new(),
@@ -567,6 +672,16 @@ impl Studio {
                     let text = "You cannot type this key any more while the shortcut exists. Add \
                                 Ctrl, Alt or Win to keep it.";
                     ui.note_colored(&mut card, text, COLOR_WARNING);
+                }
+            }
+            IntervalSecs { seconds } => {
+                ui.note(&mut card, "Runs again and again while LogiFeather is open.");
+                let id = Id("trigger-seconds", index);
+                if let Some(seconds) = duration_row(ui, &mut card, id, "Every", *seconds) {
+                    self.edit_action(&action.id, move |a| a.trigger = IntervalSecs { seconds });
+                }
+                if action.repeat_mode == MacroRepeatMode::RepeatWhileHolding {
+                    ui.note(&mut card, "Runs once each time, because no button is held.");
                 }
             }
         }
@@ -641,7 +756,16 @@ impl Studio {
             let names = || new.iter().map(|s| step_name(s).to_owned()).collect();
             if let Some(i) = ui.select(Id("step-add", 0), menu, "Add step", None, names) {
                 let step = new[i].clone();
-                self.edit_steps(&action.id, on_release, move |steps| steps.push(step));
+                if let SmartActionStep::Action { action: none } = &step {
+                    let at = StepRef {
+                        action: action.id.clone(),
+                        on_release,
+                        index: steps.len(),
+                    };
+                    self.choose_step_action(&at, none);
+                } else {
+                    self.edit_steps(&action.id, on_release, move |steps| steps.push(step));
+                }
             }
         }
         ui.end_card(card)
@@ -843,6 +967,12 @@ impl Studio {
                     brightness: *brightness,
                 })
             }
+            Action { action } => {
+                if ui.button(area, &action_label(config, action), Style::Normal) {
+                    self.choose_step_action(at, action);
+                }
+                None
+            }
         }
     }
 
@@ -910,6 +1040,9 @@ mod tests {
                 SmartActionTrigger::Hotkey { modifiers, key } => {
                     assert!(parse_key_name(key).is_some(), "{name}: {key}");
                     assert!(!blocks_typing(modifiers, key), "{name}");
+                }
+                SmartActionTrigger::IntervalSecs { seconds } => {
+                    assert!(*seconds > 0, "{name}");
                 }
             }
         }

@@ -7,6 +7,9 @@ use std::process::{Command, Stdio};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+};
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, CREATE_NO_WINDOW, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION,
@@ -14,6 +17,9 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
     OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
+use windows::Win32::UI::Shell::{
+    FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible,
@@ -24,13 +30,19 @@ pub const PICK_FILE_ARG: &str = "--pick-file";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileKind {
     OpenProgram,
+    OpenSound,
+    OpenAny,
+    OpenFolder,
     OpenToml,
     SaveToml,
 }
 
 impl FileKind {
-    const ALL: [(Self, &'static str); 3] = [
+    const ALL: [(Self, &'static str); 6] = [
         (Self::OpenProgram, "open-program"),
+        (Self::OpenSound, "open-sound"),
+        (Self::OpenAny, "open-any"),
+        (Self::OpenFolder, "open-folder"),
         (Self::OpenToml, "open-toml"),
         (Self::SaveToml, "save-toml"),
     ];
@@ -75,6 +87,13 @@ fn show_dialog(kind: FileKind, suggested: &str) -> Option<String> {
             "Programs (*.exe)\0*.exe\0All files\0*.*\0\0",
             "exe\0",
         ),
+        FileKind::OpenSound => (
+            "Choose a sound",
+            "Sounds (*.wav)\0*.wav\0\0",
+            "wav\0",
+        ),
+        FileKind::OpenAny => ("Choose a file", "All files\0*.*\0\0", "\0"),
+        FileKind::OpenFolder => return choose_folder(),
         FileKind::OpenToml => (
             "Import",
             "LogiFeather files (*.toml)\0*.toml\0\0",
@@ -116,6 +135,23 @@ fn show_dialog(kind: FileKind, suggested: &str) -> Option<String> {
     accepted
         .as_bool()
         .then(|| String::from_utf16_lossy(&path[..len]))
+}
+
+fn choose_folder() -> Option<String> {
+    unsafe {
+        // This process ends right after the dialog, so nothing has to be uninitialized.
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().ok()?;
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let options = dialog.GetOptions().ok()?;
+        let options = options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM;
+        dialog.SetOptions(options).ok()?;
+        dialog.Show(None).ok()?;
+        let path = dialog.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let text = path.to_string().ok();
+        CoTaskMemFree(Some(path.0 as *const _));
+        text
+    }
 }
 
 /// File names of the programs that currently have a window, without duplicates.

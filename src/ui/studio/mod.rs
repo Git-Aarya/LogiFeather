@@ -2,6 +2,8 @@
 //! recorder, so every screen can be drawn in tests.
 
 mod assignments;
+mod editor;
+mod game_mode;
 mod haptics;
 mod keycontrol;
 mod lighting;
@@ -104,7 +106,8 @@ pub enum FilePurpose {
     ExportSlot,
     /// Adds the program to an app profile, or to a new one.
     ProfileProgram(Option<usize>),
-    PickerProgram,
+    /// A file, folder or program for the action that is being set up.
+    PickerFile,
     StepProgram(StepRef),
     /// The program that starts the smart action with this ID.
     TriggerProgram(String),
@@ -143,6 +146,7 @@ pub struct DeckData {
 enum Page {
     Sensitivity,
     Assignments,
+    GameMode,
     Ring,
     Haptics,
     Onboard,
@@ -160,6 +164,7 @@ impl Page {
 }
 
 const HAPTICS_ICON: &str = "\u{E877}";
+const GAME_ICON: &str = "\u{E7FC}";
 
 /// A page with its name and icon.
 type NavItem = (Page, &'static str, &'static str);
@@ -180,7 +185,11 @@ fn device_pages(device: &DeviceSnapshot, ring_on_all_mice: bool) -> Vec<NavItem>
         .then_some((Page::Lighting, "LIGHTSYNC RGB", icon::COLOR));
     if device.is_keyboard() {
         let keys = (Page::Assignments, "KEYCONTROL & Keys", icon::KEYBOARD);
-        return [Some(keys), lighting, onboard].into_iter().flatten().collect();
+        let game = device
+            .supports_game_mode()
+            .then_some((Page::GameMode, "Game Mode", GAME_ICON));
+        let pages = [Some(keys), game, lighting, onboard];
+        return pages.into_iter().flatten().collect();
     }
     let (pointer, buttons) = match (device.is_mouse(), device.is_mx_series()) {
         (true, true) => ("Point & Scroll", "Buttons & Gestures"),
@@ -225,6 +234,8 @@ pub struct Studio {
     max_scroll: f32,
     capture: Option<Capture>,
     picker: Option<picker::Picker>,
+    /// A menu was open at the end of the last frame.
+    menu_open: bool,
 
     scope: Scope,
     gshift: bool,
@@ -232,8 +243,11 @@ pub struct Studio {
     /// Layer of the keyboard page, and the key selected there as a HID usage ID.
     layer: KeycontrolLayer,
     key: Option<u8>,
-    /// Clicks on keys choose what Game Mode turns off instead of selecting the key.
-    picks_game_keys: bool,
+    key_tab: keycontrol::Tab,
+    /// The smart action that clicks on keys assign.
+    macro_id: Option<String>,
+    /// Name for a preset or animation that is about to be saved.
+    new_name: String,
 
     /// Onboard slots with edits that are not written yet, by device and slot.
     drafts: BTreeMap<(String, u8), OnboardSlotProfile>,
@@ -279,12 +293,15 @@ impl Studio {
             max_scroll: 0.0,
             capture: None,
             picker: None,
+            menu_open: false,
             scope: Scope::Device,
             gshift: false,
             control: None,
             layer: KeycontrolLayer::Base,
             key: None,
-            picks_game_keys: false,
+            key_tab: keycontrol::Tab::Keys,
+            macro_id: None,
+            new_name: String::new(),
             drafts: BTreeMap::new(),
             onboard_slot: None,
             memory_requested: BTreeSet::new(),
@@ -352,9 +369,9 @@ impl Studio {
             FilePurpose::ImportSlot => self.import_slot(&path),
             FilePurpose::ExportSlot => self.export_slot(&path),
             FilePurpose::ProfileProgram(profile) => self.add_profile_program(profile, program()),
-            FilePurpose::PickerProgram => {
+            FilePurpose::PickerFile => {
                 if let Some(picker) = &mut self.picker {
-                    picker.program = path.to_string_lossy().into_owned();
+                    picker.set_file(path);
                 }
             }
             FilePurpose::StepProgram(step) => self.set_step_program(step, path),
@@ -402,7 +419,6 @@ impl Studio {
         self.device = Some(id.to_owned());
         self.control = None;
         self.key = None;
-        self.picks_game_keys = false;
         self.onboard_slot = None;
         self.lighting_tab = None;
         self.paint_draft = None;
@@ -455,21 +471,32 @@ impl Studio {
         self.receivers_requested = false;
         self.picker = None;
         self.capture = None;
+        self.new_name.clear();
         self.scroll = 0.0;
         self.stop_recording();
     }
 
     /// Goes back one step. Returns `false` when there is nothing left to leave.
     pub fn escape(&mut self) -> bool {
-        self.capture.take().is_some() || self.picker.take().is_some()
+        if self.capture.take().is_some() {
+            return true;
+        }
+        let open = self.picker.is_some();
+        self.picker_back();
+        open
     }
 
+    /// Whether every key press belongs to [`Self::key_pressed`]: for a shortcut, or for the
+    /// search among all actions.
     pub fn is_capturing(&self) -> bool {
-        self.capture.is_some()
+        self.capture.is_some() || (self.picker.is_some() && !self.menu_open)
     }
 
-    /// Hands a key press to whatever is waiting for a shortcut.
+    /// Hands a key press to whatever is waiting for it.
     pub fn key_pressed(&mut self, vk: u16, modifiers: Vec<KeyMod>) {
+        if self.capture.is_none() {
+            return self.picker_key(vk, &modifiers);
+        }
         let Some(key) = key_name(VIRTUAL_KEY(vk)) else {
             return;
         };
@@ -481,8 +508,9 @@ impl Studio {
         }
         match self.capture.take() {
             Some(Capture::Picker) => {
-                if let Some(picker) = &mut self.picker {
-                    picker.chord = (modifiers, key);
+                let draft = self.picker.as_mut().and_then(|p| p.draft.as_mut());
+                if let Some(draft @ RemapAction::KeyChord { .. }) = draft {
+                    *draft = RemapAction::KeyChord { modifiers, key };
                 }
             }
             Some(Capture::Step(step)) => self.set_step_keys(step, modifiers, key),
@@ -516,6 +544,7 @@ impl Studio {
             match self.page {
                 Page::Sensitivity => self.sensitivity_page(ui, at),
                 Page::Assignments => self.assignments_page(ui, at),
+                Page::GameMode => self.game_mode_page(ui, at),
                 Page::Ring => self.ring_page(ui, at),
                 Page::Haptics => self.haptics_page(ui, at),
                 Page::Onboard => self.onboard_page(ui, at),
@@ -525,7 +554,8 @@ impl Studio {
                 Page::Settings => self.settings_page(ui, at),
             }
         };
-        ui.enabled = !ui.menu_open();
+        self.menu_open = ui.menu_open();
+        ui.enabled = !self.menu_open;
         let content = bottom - top + 14.0;
         self.max_scroll = (content - view.height()).max(0.0);
         let clamped = self.scroll.min(self.max_scroll);
@@ -809,6 +839,7 @@ pub(super) const RING_ICONS: &[(&str, &str)] = &[
     ("settings", icon::SETTINGS),
     ("save", icon::SAVE),
     ("edit", "\u{E70F}"),
+    ("timer", "\u{E916}"),
 ];
 
 fn action_icon_name(action: &RemapAction) -> &'static str {
@@ -877,6 +908,18 @@ fn action_icon_name(action: &RemapAction) -> &'static str {
             "Premiere" | "Spotify" => "play",
             _ => "apps",
         },
+        Clipboard { .. } => "copy",
+        DateTime { .. } | Widget { .. } | DelayedAction { .. } => "timer",
+        WindowsSetting { .. } => "settings",
+        SystemControl { .. } => "windows",
+        OpenPath { .. } => "folder",
+        PlaySound { .. } => "volume",
+        MouseClick { .. } | MouseScrollAction { .. } | MouseMove { .. } => "mouse",
+        PasteUnicode { .. } => "text",
+        RunShell { .. } | MultiAction { .. } | MultiToggle { .. } => "lightning",
+        HttpWebhook { .. } | AiAction { .. } => "globe",
+        CustomAdjustment { .. } => "speed",
+        ShowToast { .. } => "apps",
     }
 }
 
@@ -916,6 +959,10 @@ fn action_label(config: &AppConfig, action: &RemapAction) -> String {
         RemapAction::Passthrough => return "Built-in function".to_owned(),
         RemapAction::Disabled => return "Does nothing".to_owned(),
         RemapAction::RingDial { dial, step } => return dial_step_label(*dial, *step).to_owned(),
+        RemapAction::CustomAdjustment { id, step } => {
+            let turn = ["counterclockwise", "press", "clockwise"][(step.signum() + 1) as usize];
+            return format!("{}: {turn}", adjustment_name(config, id));
+        }
         other => return other.short_label(),
     };
     let presets = crate::remap::smart_action_presets();
@@ -923,6 +970,11 @@ fn action_label(config: &AppConfig, action: &RemapAction) -> String {
     known
         .or_else(|| presets.iter().find(|a| a.id == *id))
         .map_or_else(|| "Missing smart action".to_owned(), |a| a.name.clone())
+}
+
+fn adjustment_name<'a>(config: &'a AppConfig, id: &str) -> &'a str {
+    let known = config.custom_adjustments.iter().find(|a| a.id == id);
+    known.map_or("Missing adjustment", |a| &a.name)
 }
 
 /// Label without the shortcut in brackets.

@@ -23,6 +23,16 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
 
 /// Changes display brightness by `percent` without blocking. A monitor can take 50 ms or more to
 /// answer, so changes requested meanwhile are added up and applied together.
+pub(super) fn set(pct: u8) {
+    let _ = std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            let absolute = Some(pct.min(100));
+            if !adjust_monitor(0, absolute) {
+                adjust_panel(0, absolute);
+            }
+        });
+}
 pub(super) fn adjust(percent: i32) {
     PENDING.fetch_add(percent, Ordering::SeqCst);
     if RUNNING.swap(true, Ordering::SeqCst) {
@@ -34,8 +44,8 @@ pub(super) fn adjust(percent: i32) {
         .spawn(|| loop {
             let change = PENDING.swap(0, Ordering::SeqCst);
             if change != 0 {
-                if !adjust_monitor(change) {
-                    adjust_panel(change);
+                if !adjust_monitor(change, None) {
+                    adjust_panel(change, None);
                 }
                 continue;
             }
@@ -51,7 +61,7 @@ pub(super) fn adjust(percent: i32) {
 }
 
 /// Adjusts the monitor under the pointer over DDC/CI. Built-in panels do not support this.
-fn adjust_monitor(change: i32) -> bool {
+fn adjust_monitor(change: i32, absolute: Option<u8>) -> bool {
     let (x, y) = super::cursor();
     unsafe {
         let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
@@ -68,7 +78,10 @@ fn adjust_monitor(change: i32) -> bool {
             let handle = entry.hPhysicalMonitor;
             let (mut min, mut current, mut max) = (0, 0, 0);
             if GetMonitorBrightness(handle, &mut min, &mut current, &mut max) != 0 && max > min {
-                let target = scaled(change, min, current, max);
+                let target = absolute.map_or_else(
+                    || scaled(change, min, current, max),
+                    |pct| scaled(pct.into(), min, min, max),
+                );
                 adjusted |= SetMonitorBrightness(handle, target) != 0;
             }
         }
@@ -84,7 +97,7 @@ fn scaled(percent: i32, min: u32, current: u32, max: u32) -> u32 {
 }
 
 /// Adjusts a built-in laptop panel.
-fn adjust_panel(change: i32) -> bool {
+fn adjust_panel(change: i32, absolute: Option<u8>) -> bool {
     unsafe {
         let Ok(panel) = CreateFileW(
             w!("\\\\.\\LCD"),
@@ -118,7 +131,11 @@ fn adjust_panel(change: i32) -> bool {
         let mut state = [0u8; 3];
         let adjusted = query(IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS, &mut state).is_some() && {
             let current = if state[0] == 2 { state[2] } else { state[1] };
-            let target = nearest_level(&levels[..supported], current, change);
+            let target = nearest_level(
+                &levels[..supported],
+                current,
+                absolute.map_or(change, |v| i32::from(v) - i32::from(current)),
+            );
             let request = [DISPLAYPOLICY_BOTH, target, target];
             DeviceIoControl(
                 panel,
@@ -139,6 +156,9 @@ fn adjust_panel(change: i32) -> bool {
 
 /// Picks the supported level closest to the request, moving at least one level if there is one.
 fn nearest_level(levels: &[u8], current: u8, change: i32) -> u8 {
+    if change == 0 {
+        return current;
+    }
     let target = (i32::from(current) + change).clamp(0, 100);
     levels
         .iter()

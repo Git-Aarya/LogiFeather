@@ -7,12 +7,18 @@ use crate::types::{FlowConfig, FlowEdge, PairingStatus, ReceiverProtocol, RingTr
 const PAIRING_SECS: u8 = 60;
 
 /// Completes a typed web address. `None` for anything that a browser would not open.
-fn web_address(typed: &str) -> Option<String> {
+pub(super) fn web_address(typed: &str) -> Option<String> {
     let typed = typed.trim();
     let (scheme, rest) = typed.split_once("://").unwrap_or(("https", typed));
     let is_web = ["http", "https"].iter().any(|s| scheme.eq_ignore_ascii_case(s));
     let is_complete = !rest.is_empty() && !rest.contains(char::is_whitespace);
     (is_web && is_complete).then(|| format!("{}://{rest}", scheme.to_ascii_lowercase()))
+}
+
+/// Whether `name` can be an environment variable. Keys pasted by mistake usually cannot.
+fn is_variable_name(name: &str) -> bool {
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    !name.starts_with(|c: char| c.is_ascii_digit()) && name.chars().all(is_word)
 }
 
 impl Studio {
@@ -36,6 +42,7 @@ impl Studio {
         }
         columns.place(|at| self.general_card(ui, at));
         columns.place(|at| self.ring_settings_card(ui, at));
+        columns.place(|at| self.assistant_card(ui, at));
         columns.place(|at| self.flow_card(ui, at));
         columns.place(|at| self.backup_card(ui, at));
         columns.place(|at| self.status_card(ui, at));
@@ -184,6 +191,63 @@ impl Studio {
         ui.end_card(card)
     }
 
+    fn assistant_card(&mut self, ui: &mut Ui, (x, y, w): At) -> f32 {
+        let now = self.data.config.general.ai_endpoint.clone();
+        let mut new = now.clone();
+        let mut card = ui.card(Id("assistant", 0), x, y, w, "AI Assistant & Custom Endpoint");
+        let mut field = |id, title, value: &str, hint| {
+            let typed = ui.field_row(&mut card, Id("assistant", id), title, value, hint);
+            typed.map(|text| text.trim().to_owned())
+        };
+        // An empty address turns the feature off again.
+        let address = |typed: &str| match typed {
+            "" => Some(String::new()),
+            typed => web_address(typed),
+        };
+        let mut wrong_address = false;
+        if let Some(typed) = field(1, "Assistant page", &now.chat_url, "https://") {
+            match address(&typed) {
+                Some(url) => new.chat_url = url,
+                None => wrong_address = true,
+            }
+        }
+        let hint = "https://\u{2026}/chat/completions";
+        if let Some(typed) = field(2, "API address", &now.api_url, hint) {
+            match address(&typed) {
+                Some(url) => new.api_url = url,
+                None => wrong_address = true,
+            }
+        }
+        if let Some(model) = field(3, "Model", &now.model, "Name of the model") {
+            new.model = model;
+        }
+        if let Some(name) = field(4, "Key variable", &now.api_key_env, "AI_API_KEY") {
+            if is_variable_name(&name) {
+                new.api_key_env = name;
+            } else {
+                self.notice("Enter the name of an environment variable, not the key itself");
+            }
+        }
+        if let Some(prompt) = field(5, "Instructions", &now.system_prompt, "Optional") {
+            new.system_prompt = prompt;
+        }
+        if wrong_address {
+            self.notice("Enter a web address, for example https://example.com");
+        }
+        let text = if now.api_url.is_empty() {
+            "AI actions copy a finished prompt and open the assistant page. With an API address, \
+             the answer comes back to the clipboard directly."
+        } else {
+            "AI actions send the text on the clipboard to the API address and copy the answer. \
+             The key is read from the environment variable and never stored."
+        };
+        ui.note(&mut card, text);
+        if new != now {
+            self.edit(move |config| config.general.ai_endpoint = new);
+        }
+        ui.end_card(card)
+    }
+
     fn flow_card(&mut self, ui: &mut Ui, (x, y, w): At) -> f32 {
         let now = self.data.config.flow.clone();
         let mut new = now.clone();
@@ -323,7 +387,17 @@ impl Studio {
 
 #[cfg(test)]
 mod tests {
-    use super::web_address;
+    use super::{is_variable_name, web_address};
+
+    #[test]
+    fn keys_are_not_taken_for_variable_names() {
+        for name in ["", "AI_API_KEY", "_key2"] {
+            assert!(is_variable_name(name), "{name}");
+        }
+        for name in ["sk-12345", "2FAST", "two words", "a=b"] {
+            assert!(!is_variable_name(name), "{name}");
+        }
+    }
 
     #[test]
     fn only_web_addresses_are_accepted() {

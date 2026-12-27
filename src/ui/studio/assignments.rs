@@ -1,11 +1,15 @@
 //! Button assignments on a drawing of the mouse, with a second G-Shift layer.
 
+use super::editor::can_try;
 use super::picker::{Picker, Target};
 use super::*;
 use crate::catalog;
 use crate::config::{trigger_to_key, AppProfileRule, Bindings};
 use crate::remap::gesture_preset_action;
-use crate::types::{ControlHotspot, DeviceSilhouette, GesturePreset, SilhouetteKind, ThumbwheelMode};
+use crate::types::{
+    ControlHotspot, CustomAdjustmentConfig, DeviceSilhouette, GesturePreset, SilhouetteKind,
+    ThumbwheelMode,
+};
 use crate::ui::art;
 
 /// Where the action of a control is stored.
@@ -154,6 +158,41 @@ pub(super) fn gesture_parts(action: &mut RemapAction) -> Option<[&mut RemapActio
 
 const DIRECTIONS: [&str; 5] = ["Click", "Up", "Down", "Left", "Right"];
 
+/// One of the three actions of a custom adjustment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Turn {
+    Clockwise,
+    Counterclockwise,
+    Press,
+}
+
+const TURNS: [(Turn, &str); 3] = [
+    (Turn::Counterclockwise, "Counterclockwise"),
+    (Turn::Press, "Press"),
+    (Turn::Clockwise, "Clockwise"),
+];
+
+/// Menu of the custom adjustments. Returns the ID of the one that was chosen.
+pub(super) fn adjustment_menu(
+    ui: &mut Ui,
+    card: &mut Card,
+    id: Id,
+    config: &AppConfig,
+    current: Option<&str>,
+) -> Option<String> {
+    let all = &config.custom_adjustments;
+    if all.is_empty() {
+        ui.note(card, "Create a custom adjustment under the buttons of this device first.");
+        return None;
+    }
+    let now = current.and_then(|id| all.iter().position(|a| a.id == id));
+    let label = now.map_or("Choose one", |i| &all[i].name);
+    let names = || all.iter().map(|a| a.name.clone()).collect();
+    let title = ("Custom adjustment", "Its actions run when the wheel turns.");
+    let chosen = ui.select_row(card, id, title, label, now, names)?;
+    Some(all[chosen].id.clone())
+}
+
 impl Studio {
     pub(super) fn assignments_page(&mut self, ui: &mut Ui, (x, y, w): At) -> f32 {
         let devices = self.data.snapshots.clone();
@@ -194,7 +233,8 @@ impl Studio {
         let y = ui.end_card(card);
         let hotspot = shape.hotspots.iter().find(|h| h.trigger == selected);
         let binding = self.binding(device, selected, self.gshift);
-        self.inspector(ui, device, hotspot.unwrap(), binding, (x, y, w))
+        let y = self.inspector(ui, device, hotspot.unwrap(), binding, (x, y, w));
+        self.adjustments_card(ui, &config, (x, y, w))
     }
 
     pub(super) fn remapping_notice(
@@ -391,15 +431,8 @@ impl Studio {
         if own && ui.button(button(188.0, 72.0), "Reset", Style::Normal) {
             press = Some(Press::Reset);
         }
-        let held = matches!(
-            action,
-            RemapAction::Passthrough
-                | RemapAction::Disabled
-                | RemapAction::Gesture { .. }
-                | RemapAction::GShiftHold
-                | RemapAction::DpiShiftHold
-        );
-        if !held && ui.button(button(266.0, 72.0), "Try it", Style::Normal) {
+        let harmless = can_try(&self.data.config, action);
+        if harmless && ui.button(button(266.0, 72.0), "Try it", Style::Normal) {
             self.outbox.push(DeckEvent::Run(action.clone()));
         }
         press
@@ -477,6 +510,119 @@ impl Studio {
                 }
             });
         }
+        if mode != ThumbwheelMode::CustomAdjustment {
+            return;
+        }
+        let profile = binding.profile(&config);
+        let own = profile.and_then(|p| p.thumbwheel_adjustment_id.as_deref());
+        let device = config.devices.get(&binding.device_id);
+        let current = own.or_else(|| device?.thumbwheel_adjustment_id.as_deref());
+        let id = Id("wheel-adjustment", 0);
+        if let Some(chosen) = adjustment_menu(ui, card, id, &config, current) {
+            let binding = binding.clone();
+            self.edit(move |config| match binding.scope {
+                Scope::Profile(i) => {
+                    if let Some(profile) = config.app_profiles.get_mut(i) {
+                        profile.thumbwheel_adjustment_id = Some(chosen);
+                    }
+                }
+                _ => {
+                    let device = config.devices.entry(binding.device_id).or_default();
+                    device.thumbwheel_adjustment_id = Some(chosen);
+                }
+            });
+        }
+    }
+
+    // --- Custom adjustments ----------------------------------------------------------------
+
+    /// Adds an adjustment with a name of its own and returns it.
+    pub(super) fn new_adjustment(&mut self) -> CustomAdjustmentConfig {
+        let known = &self.data.config.custom_adjustments;
+        let is_free = |n: &usize| {
+            let id = format!("adjustment-{n}");
+            known.iter().all(|a| a.id != id)
+        };
+        let n = (known.len() + 1..).find(is_free).unwrap();
+        let adjustment = CustomAdjustmentConfig {
+            id: format!("adjustment-{n}"),
+            name: format!("Adjustment {n}"),
+            ..Default::default()
+        };
+        let new = adjustment.clone();
+        self.edit(move |config| config.custom_adjustments.push(new));
+        adjustment
+    }
+
+    fn edit_adjustment(
+        &mut self,
+        id: &str,
+        change: impl FnOnce(&mut CustomAdjustmentConfig) + 'static,
+    ) {
+        let id = id.to_owned();
+        self.edit(move |config| {
+            if let Some(found) = config.custom_adjustments.iter_mut().find(|a| a.id == id) {
+                change(found);
+            }
+        });
+    }
+
+    pub(super) fn set_adjustment_action(&mut self, id: &str, turn: Turn, action: RemapAction) {
+        self.edit_adjustment(id, move |adjustment| match turn {
+            Turn::Clockwise => *adjustment.cw_action = action,
+            Turn::Counterclockwise => *adjustment.ccw_action = action,
+            Turn::Press => {
+                let action = Some(action).filter(|a| *a != RemapAction::Disabled);
+                adjustment.press_action = action.map(Box::new);
+            }
+        });
+    }
+
+    pub(super) fn adjustments_card(&mut self, ui: &mut Ui, config: &AppConfig, (x, y, w): At) -> f32 {
+        let mut card = ui.card(Id("adjustments", 0), x, y, w, "Custom adjustments");
+        let text = "An adjustment has one action for each direction of a turn and one for a press. \
+                    Use it for the thumbwheel, a dial on the ring, or single keys and buttons.";
+        ui.note(&mut card, text);
+        for (i, adjustment) in config.custom_adjustments.iter().enumerate() {
+            let row = card.row(40.0);
+            let name = RectF::xywh(row.left, row.top + 6.0, 260.0, 30.0);
+            let id = Id("adjustment-name", i);
+            if let Some(typed) = ui.field(id, name, &adjustment.name, "Name") {
+                let typed = typed.trim().to_owned();
+                if !typed.is_empty() {
+                    self.edit_adjustment(&adjustment.id, move |a| a.name = typed);
+                }
+            }
+            let delete = RectF::xywh(row.right - 100.0, name.top, 100.0, 30.0);
+            if ui.confirm_button(Id("adjustment-delete", i), delete, "Delete") {
+                let id = adjustment.id.clone();
+                self.edit(move |config| remove_adjustment(config, &id));
+            }
+            let row = card.row(56.0);
+            let cell_w = (row.width() - 16.0) / 3.0;
+            for (column, (turn, title)) in TURNS.into_iter().enumerate() {
+                let left = row.left + column as f32 * (cell_w + 8.0);
+                let cell = RectF::xywh(left, row.top + 2.0, cell_w, 44.0);
+                let action = match turn {
+                    Turn::Clockwise => Some(&adjustment.cw_action),
+                    Turn::Counterclockwise => Some(&adjustment.ccw_action),
+                    Turn::Press => adjustment.press_action.as_ref(),
+                };
+                let action = action.map_or(RemapAction::Disabled, |a| (**a).clone());
+                if action_cell(ui, cell, title, &short_title(config, &action)) {
+                    let title = format!("{}, {}", adjustment.name, title.to_lowercase());
+                    let target = Target::Adjustment(adjustment.id.clone(), turn);
+                    self.picker = Some(Picker::new(target, &title, &action));
+                    self.scroll = 0.0;
+                }
+            }
+        }
+        let row = card.row(38.0);
+        let add = RectF::xywh(row.left, row.top + 6.0, 150.0, 30.0);
+        if ui.button(add, "New adjustment", Style::Normal) {
+            self.new_adjustment();
+        }
+        ui.end_card(card)
     }
 
     fn gesture_editor(
@@ -508,25 +654,12 @@ impl Studio {
         for (i, part) in parts.into_iter().enumerate() {
             let (dx, dy) = spots[i];
             let cell = RectF::xywh(cx + dx * 222.0 - 105.0, cy + dy * 48.0 - 21.0, 210.0, 42.0);
-            if ui.clicked(cell) {
+            if action_cell(ui, cell, DIRECTIONS[i], &short_title(&config, part)) {
                 let title = format!("{label}, {}", DIRECTIONS[i].to_lowercase());
                 let target = Target::Gesture(binding.clone(), i);
                 self.picker = Some(Picker::new(target, &title, part));
                 self.scroll = 0.0;
             }
-            let fill = if ui.hovered(cell) {
-                COLOR_SURFACE_HOVER
-            } else {
-                COLOR_SURFACE_RAISED
-            };
-            ui.cv.fill_rounded_rect(cell, 10.0, fill);
-            ui.cv.stroke_rounded_rect(cell, 10.0, 1.0, COLOR_BORDER);
-            let text = cell.inset(10.0, 0.0);
-            let name = RectF::new(text.left, cell.top + 3.0, text.right, cell.top + 19.0);
-            ui.text(name, DIRECTIONS[i], F::Small, COLOR_TEXT_TERTIARY, Center);
-            let title = RectF::new(text.left, cell.top + 18.0, text.right, cell.bottom - 3.0);
-            let action = short_title(&config, part);
-            ui.text(title, &action, F::Small, COLOR_TEXT_PRIMARY, Center);
         }
         let value = threshold_px as f32;
         let id = Id("gesture-distance", 0);
@@ -537,6 +670,36 @@ impl Studio {
             }
             let binding = binding.clone();
             self.edit(move |config| binding.store(config, Some(action)));
+        }
+    }
+}
+
+/// Clickable box with the name of a direction above its action.
+fn action_cell(ui: &mut Ui, cell: RectF, name: &str, action: &str) -> bool {
+    let clicked = ui.clicked(cell);
+    let fill = if ui.hovered(cell) {
+        COLOR_SURFACE_HOVER
+    } else {
+        COLOR_SURFACE_RAISED
+    };
+    ui.cv.fill_rounded_rect(cell, 10.0, fill);
+    ui.cv.stroke_rounded_rect(cell, 10.0, 1.0, COLOR_BORDER);
+    let text = cell.inset(10.0, 0.0);
+    let top = RectF::new(text.left, cell.top + 3.0, text.right, cell.top + 19.0);
+    ui.text(top, name, F::Small, COLOR_TEXT_TERTIARY, Center);
+    let bottom = RectF::new(text.left, cell.top + 18.0, text.right, cell.bottom - 3.0);
+    ui.text(bottom, action, F::Small, COLOR_TEXT_PRIMARY, Center);
+    clicked
+}
+
+/// Deletes an adjustment and everything that turns the thumbwheel into it.
+fn remove_adjustment(config: &mut AppConfig, id: &str) {
+    config.custom_adjustments.retain(|a| a.id != id);
+    let devices = config.devices.values_mut().map(|d| &mut d.thumbwheel_adjustment_id);
+    let profiles = config.app_profiles.iter_mut().map(|p| &mut p.thumbwheel_adjustment_id);
+    for chosen in devices.chain(profiles) {
+        if chosen.as_deref() == Some(id) {
+            *chosen = None;
         }
     }
 }

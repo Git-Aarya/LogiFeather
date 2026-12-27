@@ -6,6 +6,10 @@ pub mod win_hid;
 
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{
+    atomic::{AtomicU8, Ordering},
+    Arc,
+};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -149,7 +153,35 @@ impl Player {
     }
 }
 
+fn idle_level(settings: &SavedDeviceSettings, seconds: u32, brightness: u8) -> Option<u8> {
+    let reached = |limit: Option<u16>| limit.is_some_and(|s| s > 0 && seconds >= u32::from(s));
+    if reached(settings.inactivity_sleep_secs) {
+        Some(0)
+    } else if reached(settings.inactivity_dim_secs) {
+        Some(brightness.min(15))
+    } else {
+        None
+    }
+}
+fn idle_seconds() -> Option<u32> {
+    use windows::Win32::{
+        System::SystemInformation::GetTickCount,
+        UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO},
+    };
+    let mut info = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    unsafe {
+        GetLastInputInfo(&mut info)
+            .as_bool()
+            .then(|| GetTickCount().wrapping_sub(info.dwTime) / 1000)
+    }
+}
+
 pub struct HardwareEngine {
+    idle_levels: HashMap<String, u8>,
+    temporary_game: HashMap<String, bool>,
     players: HashMap<String, Player>,
     channels: Vec<Box<dyn HidppChannel>>,
     devices: Vec<ActiveDeviceNode>,
@@ -177,6 +209,8 @@ fn ping_with_wake_retry(
 impl HardwareEngine {
     pub fn new() -> Self {
         Self {
+            idle_levels: HashMap::new(),
+            temporary_game: HashMap::new(),
             players: HashMap::new(),
             channels: Vec::new(),
             devices: Vec::new(),
@@ -203,6 +237,8 @@ impl HardwareEngine {
 
     fn rediscover(&mut self) {
         self.players.clear();
+        self.idle_levels.clear();
+        self.temporary_game.clear();
         for dev in &self.devices {
             if dev.snapshot.online || dev.snapshot.battery.is_some() {
                 self.cached_by_slot.insert(
@@ -956,29 +992,19 @@ impl HardwareEngine {
                 inverted: fn_inv,
             });
         }
-        if let Some(gm) = saved
-            .game_mode
-            .filter(|_| saved.game_mode_disabled_keys.is_none())
+        if let Some(keys) = saved
+            .game_mode_disabled_keys
+            .as_ref()
+            .filter(|k| !k.is_empty() && saved.game_mode != Some(false))
         {
-            let _ = self.handle_command(HardwareCommand::SetGameMode {
-                device_id: device_id.to_string(),
-                enabled: gm,
-            });
-        }
-        if let Some(keys) = saved.game_mode_disabled_keys.as_ref().filter(|keys| {
-            !keys.is_empty()
-                || saved.game_mode == Some(false)
-                    && self.devices.iter().any(|d| {
-                        d.snapshot.id == id
-                            && d.snapshot
-                                .disabled_keys
-                                .as_ref()
-                                .is_some_and(|k| !k.disabled.is_empty())
-                    })
-        }) {
             let _ = self.handle_command(HardwareCommand::SetGameModeDisabledKeys {
                 device_id: id.clone(),
                 keys: keys.clone(),
+            });
+        } else if let Some(enabled) = saved.game_mode {
+            let _ = self.handle_command(HardwareCommand::SetGameMode {
+                device_id: id.clone(),
+                enabled,
             });
         }
         self.triggers.insert(id, saved.haptic_triggers.clone());
@@ -1123,6 +1149,16 @@ impl HardwareEngine {
     /// Drains asynchronous HID++ notifications (`sw_id == 0`) from all open channels without blocking.
     pub fn drain_async_events(&mut self) -> Vec<DeviceEvent> {
         let mut events = std::mem::take(&mut self.pending);
+        if !self.idle_levels.is_empty()
+            || self
+                .saved_map
+                .values()
+                .any(|s| s.inactivity_dim_secs.is_some() || s.inactivity_sleep_secs.is_some())
+        {
+            if let Some(seconds) = idle_seconds() {
+                self.apply_idle(seconds)
+            }
+        }
         self.sample();
         self.players.retain(|id, player| {
             let Some(d) = self
@@ -1132,11 +1168,20 @@ impl HardwareEngine {
             else {
                 return false;
             };
+            if self.idle_levels.get(id) == Some(&0) {
+                player.due = Instant::now() + Duration::from_millis(100);
+                return true;
+            }
             if player.due > Instant::now() {
                 return true;
             }
             let Some(i) = d.channel_idx else { return false };
-            match player.tick(d, &mut *self.channels[i]) {
+            let original = d.snapshot.lighting.as_ref().map(|l| l.brightness);
+            let result = player.tick(d, &mut *self.channels[i]);
+            if let (Some(level), Some(light)) = (original, &mut d.snapshot.lighting) {
+                light.brightness = level;
+            }
+            match result {
                 Ok(keep) => keep,
                 Err(e) => {
                     events.push(DeviceEvent::StatusBanner(e.to_string()));
@@ -1277,7 +1322,136 @@ impl HardwareEngine {
         }
     }
 
+    // This is a temporary hardware override. Never persist it into the snapshot.
+    fn apply_idle(&mut self, seconds: u32) {
+        for d in &mut self.devices {
+            if !d.snapshot.online || !d.snapshot.is_keyboard() {
+                continue;
+            }
+            let id = &d.snapshot.id;
+            let (Some(light), Some(cache), Some(i)) =
+                (&d.snapshot.lighting, &mut d.cache, d.channel_idx)
+            else {
+                continue;
+            };
+            let saved = self.saved_map.get(id);
+            let target = saved.and_then(|s| idle_level(s, seconds, light.brightness));
+            if self.idle_levels.get(id).copied() == target {
+                continue;
+            }
+            let brightness = target.unwrap_or(light.brightness);
+            let ch = &mut *self.channels[i];
+            let result = if brightness == 0 {
+                keyboard::set_lighting(ch, cache, RgbEffectKind::Off, [0; 3], 0, 5).map(|_| ())
+            } else if let Some(player) = self.players.get_mut(id) {
+                player.previous.clear();
+                player.last_base = None;
+                player.brightness = brightness;
+                player.due = Instant::now();
+                Ok(())
+            } else if light.effect == RgbEffectKind::ScreenSampler {
+                self.sampled = None;
+                self.last_sample = Instant::now() - Duration::from_secs(1);
+                Ok(())
+            } else {
+                let last_frame = saved
+                    .filter(|_| light.effect == RgbEffectKind::CustomAnimation)
+                    .and_then(|s| s.custom_animation.frames.last());
+                let base = last_frame.map_or(light.rgb, |frame| frame.base_rgb);
+                let per_key = d.snapshot.per_key_lighting.as_ref();
+                let colors = last_frame.map(|frame| &frame.keys).or_else(|| {
+                    per_key?
+                        .colors
+                        .as_ref()
+                        .filter(|_| light.effect == RgbEffectKind::PerKey)
+                });
+                if let (Some(keys), Some(colors)) = (per_key, colors) {
+                    keyboard::paint(ch, cache, &keys.supported_keys, colors, base, brightness)
+                        .map(|_| ())
+                } else {
+                    keyboard::set_lighting(ch, cache, light.effect, base, brightness, light.speed)
+                        .map(|_| ())
+                }
+            };
+            if result.is_ok() {
+                if let Some(level) = target {
+                    self.idle_levels.insert(id.clone(), level);
+                } else {
+                    self.idle_levels.remove(id);
+                }
+            }
+        }
+    }
+    // Keep temporary profile/fullscreen state out of persisted snapshots.
+    fn game_override(&mut self, profile: Option<bool>, fullscreen: bool) {
+        for d in &mut self.devices {
+            let id = &d.snapshot.id;
+            if !d.snapshot.online || !d.snapshot.is_keyboard() || d.snapshot.disabled_keys.is_none()
+            {
+                continue;
+            }
+            let settings = self.saved_map.get(id);
+            let base = d
+                .snapshot
+                .keyboard_features
+                .as_ref()
+                .and_then(|f| f.game_mode_enabled)
+                .or_else(|| settings?.game_mode)
+                .unwrap_or(false);
+            let active = profile.unwrap_or_else(|| {
+                base || fullscreen && settings.is_some_and(|s| s.game_mode_auto_fullscreen)
+            });
+            if active == self.temporary_game.get(id).copied().unwrap_or(base) {
+                continue;
+            }
+            let (Some(i), Some(cache)) = (d.channel_idx, &mut d.cache) else {
+                continue;
+            };
+            let selection = settings
+                .and_then(|s| s.game_mode_disabled_keys.as_deref())
+                .filter(|k| !k.is_empty())
+                .or_else(|| {
+                    d.snapshot
+                        .disabled_keys
+                        .as_ref()
+                        .map(|k| k.disabled.as_slice())
+                        .filter(|k| !k.is_empty())
+                });
+            let ch = &mut *self.channels[i];
+            let result = match (active, selection) {
+                (true, Some(keys)) => keyboard::replace_keys(ch, cache, keys).map(|_| ()),
+                _ => keyboard::set_game_mode(ch, cache, active),
+            };
+            if let Err(e) = result {
+                self.pending.push(DeviceEvent::StatusBanner(e.to_string()));
+            }
+            // Retry only on a new transition, never on each hardware poll.
+            if active == base {
+                self.temporary_game.remove(id);
+            } else {
+                self.temporary_game.insert(id.clone(), active);
+            }
+        }
+    }
     fn pulse(&mut self, id: &str, event: HapticEvent) {
+        if self
+            .devices
+            .iter()
+            .find(|d| d.snapshot.online && d.snapshot.haptic.as_ref().is_some_and(|h| h.supported))
+            .is_some_and(|d| {
+                let threshold = self
+                    .saved_map
+                    .get(&d.snapshot.id)
+                    .map_or(0, |s| s.haptic_battery_saver_pct);
+                threshold > 0
+                    && d.snapshot
+                        .battery
+                        .as_ref()
+                        .is_some_and(|b| b.percentage <= threshold)
+            })
+        {
+            return;
+        }
         if let Some(waveform) = self.triggers.get(id).and_then(|t| t.waveform_for(event)) {
             let _ = self.handle_command(HardwareCommand::PlayHapticWaveform {
                 device_id: None,
@@ -1313,13 +1487,19 @@ impl HardwareEngine {
                 d.channel_idx,
                 &mut d.cache,
             ) {
+                let level = self
+                    .idle_levels
+                    .get(&d.snapshot.id)
+                    .copied()
+                    .unwrap_or(l.brightness);
                 if l.effect == RgbEffectKind::ScreenSampler
+                    && level > 0
                     && keyboard::set_lighting(
                         &mut *self.channels[i],
                         cache,
                         RgbEffectKind::Static,
                         rgb,
-                        l.brightness,
+                        level,
                         l.speed,
                     )
                     .is_err()
@@ -1356,6 +1536,7 @@ impl HardwareEngine {
     }
 
     fn play(&mut self, id: String, playback: Playback, brightness: u8) -> Result<bool, HidppError> {
+        self.idle_levels.remove(&id);
         self.players.remove(&id);
         let d = self
             .devices
@@ -1416,6 +1597,7 @@ impl HardwareEngine {
                 mode: OnboardMode::OnboardMemory,
                 ..
             } => {
+                self.idle_levels.remove(device_id);
                 self.players.remove(device_id);
             }
             _ => {}
@@ -1791,17 +1973,42 @@ impl HardwareEngine {
                 let (Some(ch_idx), Some(cache)) = (dev.channel_idx, dev.cache.as_mut()) else {
                     return Err(HidppError::DeviceOffline);
                 };
-                keyboard::set_game_mode(&mut *self.channels[ch_idx], cache, enabled)?;
-                if let Some(keys) = &mut dev.snapshot.disabled_keys {
-                    if keys.selectable.is_some() {
-                        dev.snapshot.disabled_keys =
-                            keyboard::disabled_keys(&mut *self.channels[ch_idx], cache);
-                    } else {
-                        keys.disabled = if enabled {
-                            vec![0xe3, 0xe7, 0x65]
-                        } else {
-                            vec![]
-                        };
+                self.temporary_game.remove(&device_id);
+                let selection = self
+                    .saved_map
+                    .get(&device_id)
+                    .and_then(|s| s.game_mode_disabled_keys.as_ref())
+                    .filter(|keys| !keys.is_empty())
+                    .cloned()
+                    .or_else(|| {
+                        dev.snapshot
+                            .disabled_keys
+                            .as_ref()
+                            .map(|s| s.disabled.clone())
+                            .filter(|k| !k.is_empty())
+                    });
+                if let Some(keys) = selection.as_ref().filter(|_| enabled) {
+                    dev.snapshot.disabled_keys = Some(keyboard::replace_keys(
+                        &mut *self.channels[ch_idx],
+                        cache,
+                        keys,
+                    )?);
+                } else {
+                    keyboard::set_game_mode(&mut *self.channels[ch_idx], cache, enabled)?;
+                    if let Some(keys) = &mut dev.snapshot.disabled_keys {
+                        if keys.selectable.is_some() {
+                            dev.snapshot.disabled_keys =
+                                keyboard::disabled_keys(&mut *self.channels[ch_idx], cache);
+                        } else if enabled {
+                            keys.disabled = vec![0xe3, 0xe7, 0x65];
+                        }
+                    }
+                    if !enabled {
+                        if let (Some(saved), Some(state)) =
+                            (selection, &mut dev.snapshot.disabled_keys)
+                        {
+                            state.disabled = saved
+                        }
                     }
                 }
                 if let Some(kf) = &mut dev.snapshot.keyboard_features {
@@ -1994,6 +2201,7 @@ impl HardwareEngine {
                 let (Some(i), Some(cache)) = (d.channel_idx, &mut d.cache) else {
                     return Err(HidppError::DeviceOffline);
                 };
+                self.temporary_game.remove(&device_id);
                 d.snapshot.disabled_keys = Some(keyboard::replace_keys(
                     &mut *self.channels[i],
                     cache,
@@ -2106,6 +2314,12 @@ impl Default for HardwareEngine {
 
 impl Drop for HardwareEngine {
     fn drop(&mut self) {
+        if !self.temporary_game.is_empty() {
+            self.game_override(None, false);
+        }
+        if !self.idle_levels.is_empty() {
+            self.apply_idle(0);
+        }
         self.undivert_all();
     }
 }
@@ -2143,6 +2357,7 @@ pub fn probe_inventory_once() -> (Vec<DeviceSnapshot>, Vec<ReceiverInfo>) {
 }
 
 pub struct HidWorkerHandle {
+    game_profile: Arc<AtomicU8>,
     pub cmd_tx: Sender<HardwareCommand>,
     join_handle: Option<JoinHandle<()>>,
 }
@@ -2162,6 +2377,8 @@ impl HidWorkerHandle {
     {
         let (cmd_tx, cmd_rx): (Sender<HardwareCommand>, Receiver<HardwareCommand>) =
             mpsc::channel();
+        let game_profile = Arc::new(AtomicU8::new(0));
+        let profile = game_profile.clone();
         let join_handle = thread::Builder::new()
             .name("logifeather-hid".into())
             .stack_size(256 * 1024) // Slim 256 KB thread stack to minimize private memory footprint!
@@ -2169,6 +2386,7 @@ impl HidWorkerHandle {
                 let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
                 run_worker_loop(
                     cmd_rx,
+                    profile,
                     event_tx,
                     initial_saved,
                     initial_divert_cids,
@@ -2184,11 +2402,22 @@ impl HidWorkerHandle {
             .expect("spawn hid worker");
 
         Self {
+            game_profile,
             cmd_tx,
             join_handle: Some(join_handle),
         }
     }
 
+    pub fn set_game_override(&self, value: Option<bool>) {
+        self.game_profile.store(
+            match value {
+                None => 0,
+                Some(false) => 1,
+                Some(true) => 2,
+            },
+            Ordering::Relaxed,
+        );
+    }
     pub fn send(&self, cmd: HardwareCommand) {
         let _ = self.cmd_tx.send(cmd);
     }
@@ -2209,6 +2438,7 @@ impl Drop for HidWorkerHandle {
 
 fn run_worker_loop<F>(
     cmd_rx: Receiver<HardwareCommand>,
+    profile: Arc<AtomicU8>,
     event_tx: Sender<DeviceEvent>,
     saved_map: HashMap<String, SavedDeviceSettings>,
     divert_cids: Vec<u16>,
@@ -2240,6 +2470,11 @@ fn run_worker_loop<F>(
                 }
             };
 
+        let wait_step = if engine.idle_levels.is_empty() {
+            wait_step
+        } else {
+            wait_step.min(Duration::from_millis(100))
+        };
         let wait_step = engine.players.values().fold(wait_step, |wait, p| {
             wait.min(p.due.saturating_duration_since(Instant::now()))
         });
@@ -2330,6 +2565,18 @@ fn run_worker_loop<F>(
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
 
+        let game = match profile.load(Ordering::Relaxed) {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        };
+        let automatic = engine
+            .saved_map
+            .values()
+            .any(|s| s.game_mode_auto_fullscreen);
+        if game.is_some() || automatic || !engine.temporary_game.is_empty() {
+            engine.game_override(game, automatic && crate::remap::fullscreen());
+        }
         let async_evs = engine.drain_async_events();
         if !async_evs.is_empty() {
             for ev in async_evs {
@@ -2725,6 +2972,70 @@ mod tests {
         assert_eq!(packets.len(), 2);
         assert_eq!(&packets[0].payload[..4], &[2, 255, 0, 0]);
         assert_eq!(packets[1].function_id(), 7);
+    }
+    #[test]
+    fn game_mode_preserves_key_selection() {
+        let mut e = HardwareEngine::new();
+        let mut cache = FeatureCache::new(1, (2, 0));
+        cache.insert(0x4522, 4);
+        let mock = Mock::default();
+        let log = mock.0.clone();
+        e.channels.push(Box::new(mock));
+        e.devices.push(ActiveDeviceNode {
+            cache: Some(cache),
+            channel_idx: Some(0),
+            snapshot: DeviceSnapshot {
+                id: "kbd".into(),
+                kind: DeviceKind::Keyboard,
+                online: true,
+                keyboard_features: Some(KeyboardFeaturesState {
+                    game_mode_enabled: Some(true),
+                    ..Default::default()
+                }),
+                disabled_keys: Some(DisabledKeysState {
+                    max_keys: 8,
+                    selectable: None,
+                    disabled: vec![57, 227],
+                }),
+                ..Default::default()
+            },
+        });
+        e.handle_command(HardwareCommand::SetGameMode {
+            device_id: "kbd".into(),
+            enabled: false,
+        })
+        .unwrap();
+        let mut saved = SavedDeviceSettings::default();
+        saved.apply_from_snapshot(&e.devices[0].snapshot);
+        assert_eq!(saved.game_mode, Some(false));
+        assert_eq!(saved.game_mode_disabled_keys, Some(vec![57, 227]));
+        e.apply_saved_settings("kbd", &saved);
+        assert!(log
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|p| p.sub_id != 4 || p.function_id() != 1));
+    }
+    #[test]
+    fn inactivity_transitions() {
+        let mut settings = SavedDeviceSettings {
+            inactivity_dim_secs: Some(10),
+            inactivity_sleep_secs: Some(30),
+            ..Default::default()
+        };
+        for (elapsed, expected) in [
+            (9, None),
+            (10, Some(15)),
+            (29, Some(15)),
+            (30, Some(0)),
+            (0, None),
+        ] {
+            assert_eq!(idle_level(&settings, elapsed, 80), expected)
+        }
+        assert_eq!(idle_level(&settings, 10, 8), Some(8));
+        settings.inactivity_sleep_secs = Some(0);
+        settings.inactivity_dim_secs = None;
+        assert_eq!(idle_level(&settings, 100, 90), None);
     }
     #[test]
     fn animation_schedule() {

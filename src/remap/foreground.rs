@@ -8,6 +8,27 @@ use windows::{
     },
 };
 
+pub(crate) fn fullscreen() -> bool {
+    use windows::Win32::{Foundation::RECT, Graphics::Gdi::*, UI::WindowsAndMessaging::*};
+    unsafe {
+        let window = GetForegroundWindow();
+        if window.is_invalid() || window == GetShellWindow() || window == GetDesktopWindow() {
+            return false;
+        }
+        let mut bounds = RECT::default();
+        let mut monitor = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        GetWindowRect(window, &mut bounds).is_ok()
+            && GetMonitorInfoW(
+                MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST),
+                &mut monitor,
+            )
+            .as_bool()
+            && bounds == monitor.rcMonitor
+    }
+}
 fn basename() -> Option<String> {
     let mut pid = 0;
     unsafe {
@@ -50,6 +71,9 @@ pub(super) fn refresh(shared: &std::sync::Arc<Shared>, force: bool) {
         (current(&s), actions)
     };
     (shared.callback)(event);
+    if !force {
+        super::executor::haptic(shared, crate::types::HapticEvent::AppSwitch);
+    }
     for action in actions {
         super::smart::start(shared, None, action)
     }

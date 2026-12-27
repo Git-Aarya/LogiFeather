@@ -13,20 +13,24 @@ use super::*;
 use crate::types::{
     RingDialKind, RingTriggerMode, MAX_RING_FOLDER_BUBBLES, MAX_RING_ROOT_BUBBLES,
 };
-use crate::ui::plugins_catalog::{app_ring_presets, plugin_categories, preset_to_slice};
+use crate::ui::plugins_catalog::{
+    app_ring_presets, search_catalog, universal_categories, universal_to_slice,
+    UniversalCatalogItem,
+};
 
 pub(super) const MAX_CHILDREN: usize = MAX_RING_FOLDER_BUBBLES;
 
 #[derive(Default)]
 struct RingUiState {
-    /// 0 = Plugin Library, 1 = Customize Bubble.
+    /// 0 = Action Library, 1 = Customize Bubble.
     right_tab: usize,
     category_idx: usize,
+    search_query: String,
     /// Bounding rects of the 8 bubbles on the left ring preview (updated each frame for drop hit-testing).
     bubble_rects: Vec<RectF>,
     /// Active drag payload for visual drop-target highlighting.
     active_drag_bubble: Option<usize>,
-    active_drag_plugin: Option<(usize, usize)>,
+    active_drag_plugin: Option<usize>,
 }
 
 thread_local! {
@@ -429,7 +433,7 @@ impl Studio {
         let tab_row = card.row(32.0);
         if let Some(tab) = ui.segmented(
             tab_row,
-            &[("Plugins & Dials", right_tab == 0), ("Customize", right_tab == 1)],
+            &[("Action Library", right_tab == 0), ("Customize", right_tab == 1)],
         ) {
             RING_UI.with(|s| s.borrow_mut().right_tab = tab);
         }
@@ -447,90 +451,137 @@ impl Studio {
     }
 
     fn plugin_library_panel(&mut self, ui: &mut Ui, card: &mut Card, cat_idx: usize) {
-        let cats = plugin_categories();
-        let active_cat = cat_idx.min(cats.len().saturating_sub(1));
-        let pills: Vec<_> = cats
-            .iter()
-            .enumerate()
-            .map(|(i, (name, _))| (*name, i == active_cat))
-            .collect();
-        if let Some(chosen) = ui.pills(card, &pills) {
-            RING_UI.with(|s| s.borrow_mut().category_idx = chosen);
+        let query = RING_UI.with(|s| s.borrow().search_query.clone());
+        let search_row = card.row(34.0);
+        let clear_w = if query.is_empty() { 0.0 } else { 54.0 };
+        let input_rect = RectF::new(
+            search_row.left,
+            search_row.top + 1.0,
+            search_row.right - clear_w,
+            search_row.bottom - 1.0,
+        );
+        if let Some(next_q) = ui.field(
+            Id("ring-lib-search", 0),
+            input_rect,
+            &query,
+            "Search 140+ actions, Windows settings, clipboard, widgets, scripts...",
+        ) {
+            RING_UI.with(|s| s.borrow_mut().search_query = next_q);
+        }
+        if !query.is_empty() {
+            let clear_rect = RectF::new(
+                search_row.right - 50.0,
+                search_row.top + 1.0,
+                search_row.right,
+                search_row.bottom - 1.0,
+            );
+            if ui.button(clear_rect, "Clear", Style::Quiet) {
+                RING_UI.with(|s| s.borrow_mut().search_query.clear());
+            }
         }
         card.y += 4.0;
-        let target_desc = if let Some(c) = self.ring_child {
-            format!(
-                "Click any plugin to assign to sub-bubble {}, or drag onto a bubble.",
-                c + 1
-            )
-        } else {
-            format!(
-                "Click to assign to Bubble {}, or drag directly onto any bubble.",
-                self.ring_slot + 1
-            )
-        };
-        ui.note(card, &target_desc);
 
-        if let Some((_, items)) = cats.get(active_cat) {
-            for (item_idx, item) in items.iter().enumerate() {
-                let row = card.row(36.0);
-                let hit = RectF::new(row.left, row.top + 1.0, row.right, row.bottom - 1.0);
-                let hovered = ui.hovered(hit);
-                if let Some(drag) = ui.drag(Id("ring-plugin-drag", active_cat * 100 + item_idx), hit)
-                {
-                    RING_UI.with(|s| s.borrow_mut().active_drag_plugin = Some((active_cat, item_idx)));
-                    if drag.done {
-                        RING_UI.with(|s| s.borrow_mut().active_drag_plugin = None);
-                        let dropped_on = RING_UI.with(|s| {
-                            s.borrow()
-                                .bubble_rects
-                                .iter()
-                                .position(|r| r.contains(drag.x, drag.y))
+        let active_query = RING_UI.with(|s| s.borrow().search_query.clone());
+        let items: Vec<UniversalCatalogItem> = if active_query.trim().is_empty() {
+            let cats = universal_categories();
+            let active_cat = cat_idx.min(cats.len().saturating_sub(1));
+            let pills: Vec<_> = cats
+                .iter()
+                .enumerate()
+                .map(|(i, (name, _))| (*name, i == active_cat))
+                .collect();
+            if let Some(chosen) = ui.pills(card, &pills) {
+                RING_UI.with(|s| s.borrow_mut().category_idx = chosen);
+            }
+            card.y += 4.0;
+            cats.into_iter()
+                .nth(active_cat)
+                .map(|(_, list)| list)
+                .unwrap_or_default()
+        } else {
+            let found = search_catalog(&active_query);
+            ui.note(
+                card,
+                &format!(
+                    "{} matching actions (click to assign or drag onto a bubble)",
+                    found.len()
+                ),
+            );
+            found
+        };
+
+        if active_query.trim().is_empty() {
+            let target_desc = if let Some(c) = self.ring_child {
+                format!(
+                    "Click any action to assign to sub-bubble {}, or drag onto a bubble.",
+                    c + 1
+                )
+            } else {
+                format!(
+                    "Click to assign to Bubble {}, or drag onto any bubble. Use Customize for scripts & toggles.",
+                    self.ring_slot + 1
+                )
+            };
+            ui.note(card, &target_desc);
+        }
+
+        for (item_idx, entry) in items.iter().enumerate() {
+            let row = card.row(36.0);
+            let hit = RectF::new(row.left, row.top + 1.0, row.right, row.bottom - 1.0);
+            let hovered = ui.hovered(hit);
+            if let Some(drag) = ui.drag(Id("ring-plugin-drag", item_idx), hit) {
+                RING_UI.with(|s| s.borrow_mut().active_drag_plugin = Some(item_idx));
+                if drag.done {
+                    RING_UI.with(|s| s.borrow_mut().active_drag_plugin = None);
+                    let dropped_on = RING_UI.with(|s| {
+                        s.borrow()
+                            .bubble_rects
+                            .iter()
+                            .position(|r| r.contains(drag.x, drag.y))
+                    });
+                    let new_slice = universal_to_slice(entry);
+                    if let Some(target_slot) = dropped_on {
+                        let profile = self.ring_scope;
+                        self.ring_slot = target_slot;
+                        self.ring_child = None;
+                        self.edit(move |c| {
+                            if let Some(slot) = bubble_mut(c, profile, target_slot, None) {
+                                *slot = new_slice;
+                            }
                         });
-                        let new_slice = preset_to_slice(item);
-                        if let Some(target_slot) = dropped_on {
-                            let profile = self.ring_scope;
-                            self.ring_slot = target_slot;
-                            self.ring_child = None;
-                            self.edit(move |c| {
-                                if let Some(slot) = bubble_mut(c, profile, target_slot, None) {
-                                    *slot = new_slice;
-                                }
-                            });
-                        } else if hit.contains(drag.x, drag.y) {
-                            let child = self.ring_child;
-                            self.edit_bubble(child, move |b| {
-                                *b = new_slice;
-                            });
-                        }
+                    } else if hit.contains(drag.x, drag.y) {
+                        let child = self.ring_child;
+                        self.edit_bubble(child, move |b| {
+                            *b = new_slice;
+                        });
                     }
                 }
-                let fill = if hovered {
-                    COLOR_SURFACE_HOVER
-                } else {
-                    COLOR_SURFACE_RAISED
-                };
-                ui.cv.fill_rounded_rect(hit, 8.0, fill);
-                ui.cv.stroke_rounded_rect(hit, 8.0, 1.0, COLOR_BORDER);
-
-                let glyph_box = RectF::xywh(hit.left + 8.0, hit.top + 4.0, 26.0, 26.0);
-                let glyph = RING_ICONS
-                    .iter()
-                    .find(|(k, _)| *k == item.icon)
-                    .map_or(icon::APPS, |(_, g)| *g);
-                ui.icon(glyph_box, glyph, COLOR_ACCENT_TEXT);
-
-                let name_box = RectF::new(hit.left + 38.0, hit.top, hit.right - 96.0, hit.bottom);
-                ui.text(name_box, item.label, F::Body, COLOR_TEXT_PRIMARY, Left);
-
-                let sub_box = RectF::new(hit.right - 94.0, hit.top, hit.right - 10.0, hit.bottom);
-                let sub_col = if item.dial.is_some() {
-                    COLOR_ACCENT_TEXT
-                } else {
-                    COLOR_TEXT_TERTIARY
-                };
-                ui.text(sub_box, item.subtitle, F::Small, sub_col, Right);
             }
+            let fill = if hovered {
+                COLOR_SURFACE_HOVER
+            } else {
+                COLOR_SURFACE_RAISED
+            };
+            ui.cv.fill_rounded_rect(hit, 8.0, fill);
+            ui.cv.stroke_rounded_rect(hit, 8.0, 1.0, COLOR_BORDER);
+
+            let glyph_box = RectF::xywh(hit.left + 8.0, hit.top + 4.0, 26.0, 26.0);
+            let glyph = RING_ICONS
+                .iter()
+                .find(|(k, _)| *k == entry.icon)
+                .map_or(icon::APPS, |(_, g)| *g);
+            ui.icon(glyph_box, glyph, COLOR_ACCENT_TEXT);
+
+            let name_box = RectF::new(hit.left + 38.0, hit.top, hit.right - 108.0, hit.bottom);
+            ui.text(name_box, &entry.label, F::Body, COLOR_TEXT_PRIMARY, Left);
+
+            let sub_box = RectF::new(hit.right - 106.0, hit.top, hit.right - 10.0, hit.bottom);
+            let sub_col = if entry.dial.is_some() {
+                COLOR_ACCENT_TEXT
+            } else {
+                COLOR_TEXT_TERTIARY
+            };
+            ui.text(sub_box, &entry.subtitle, F::Small, sub_col, Right);
         }
     }
 
@@ -641,24 +692,64 @@ impl Studio {
                 self.scroll = 0.0;
             }
 
-            // Optional Live Scroll Dial mode.
-            let dial_label = bubble.dial.map_or("None (Click action)", |d| d.label());
+            // Optional Live Scroll Dial or Custom Adjustment mode.
+            let builtin_count = RingDialKind::all().len();
             let mut dial_names = vec!["None (Click action)".to_owned()];
             dial_names.extend(RingDialKind::all().iter().map(|d| d.label().to_owned()));
-            let cur_dial = bubble
-                .dial
-                .and_then(|d| RingDialKind::all().iter().position(|x| *x == d))
-                .map_or(0, |i| i + 1);
+            dial_names.extend(
+                config
+                    .custom_adjustments
+                    .iter()
+                    .map(|adj| format!("Custom: {}", adj.name)),
+            );
+            let cur_dial = if let Some(d) = bubble.dial {
+                RingDialKind::all()
+                    .iter()
+                    .position(|x| *x == d)
+                    .map_or(0, |i| i + 1)
+            } else if let Some(ref adj_id) = bubble.custom_adjustment_id {
+                config
+                    .custom_adjustments
+                    .iter()
+                    .position(|a| &a.id == adj_id)
+                    .map_or(0, |i| 1 + builtin_count + i)
+            } else {
+                0
+            };
+            let dial_label = dial_names
+                .get(cur_dial)
+                .cloned()
+                .unwrap_or_else(|| "None (Click action)".to_owned());
+            let custom_ids: Vec<String> = config
+                .custom_adjustments
+                .iter()
+                .map(|a| a.id.clone())
+                .collect();
             let dial_box = ui.label(card, "Scroll Dial", "", (card.w * 0.62).min(240.0));
             if let Some(i) = ui.select(
                 Id("bubble-dial", id),
                 dial_box,
-                dial_label,
+                &dial_label,
                 Some(cur_dial),
                 || dial_names,
             ) {
-                let next_dial = i.checked_sub(1).and_then(|k| RingDialKind::all().get(k).copied());
-                self.edit_bubble(child, move |b| b.dial = next_dial);
+                if i == 0 {
+                    self.edit_bubble(child, |b| {
+                        b.dial = None;
+                        b.custom_adjustment_id = None;
+                    });
+                } else if i <= builtin_count {
+                    let next_dial = RingDialKind::all().get(i - 1).copied();
+                    self.edit_bubble(child, move |b| {
+                        b.dial = next_dial;
+                        b.custom_adjustment_id = None;
+                    });
+                } else if let Some(adj_id) = custom_ids.get(i - 1 - builtin_count).cloned() {
+                    self.edit_bubble(child, move |b| {
+                        b.dial = None;
+                        b.custom_adjustment_id = Some(adj_id);
+                    });
+                }
             }
         }
 

@@ -1,9 +1,10 @@
 use crate::types::{
-    ActionsRingSlice, AudioVisualizerConfig, DeviceControlAction, DeviceSnapshot, DpiProfile,
-    FlowConfig, GesturePreset, HapticTriggerConfig, HardwareCommand, KeycontrolEntry,
-    LogicalTrigger, MediaAction, OnboardMode, OnboardSlotProfile, PerKeyColors,
-    PowerPerformanceMode, RemapAction, RgbAnimation, RgbEffectKind, RingTriggerMode,
-    SensorSettings, SmartAction, SysAction, ThumbwheelMode, WheelMode,
+    ActionsRingSlice, AiEndpointConfig, AudioVisualizerConfig, CustomAdjustmentConfig,
+    DeviceControlAction, DeviceSnapshot, DpiProfile, FlowConfig, GameModePreset, GesturePreset,
+    HapticTriggerConfig, HardwareCommand, KeycontrolEntry, LogicalTrigger, MediaAction,
+    OnboardMode, OnboardSlotProfile, PerKeyColors, PowerPerformanceMode, RemapAction,
+    RgbAnimation, RgbEffectKind, RingTriggerMode, SensorSettings, SmartAction, SysAction,
+    ThumbwheelMode, WheelMode,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{
@@ -40,6 +41,8 @@ pub struct GeneralSettings {
     pub actions_ring_all_mice: bool,
     /// URL or app opened by the Prompt Builder plugin action.
     pub prompt_builder_url: String,
+    /// Vendor-agnostic AI endpoint configuration for clipboard AI prompts and chat launching.
+    pub ai_endpoint: AiEndpointConfig,
 }
 impl Default for GeneralSettings {
     fn default() -> Self {
@@ -57,6 +60,7 @@ impl Default for GeneralSettings {
             ring_trigger_mode: RingTriggerMode::Both,
             actions_ring_all_mice: false,
             prompt_builder_url: "https://chatgpt.com".to_string(),
+            ai_endpoint: AiEndpointConfig::default(),
         }
     }
 }
@@ -112,6 +116,26 @@ pub struct SavedDeviceSettings {
     pub power_mode: Option<PowerPerformanceMode>,
     pub inactivity_dim_secs: Option<u16>,
     pub inactivity_sleep_secs: Option<u16>,
+    /// Scroll speed multiplier (1..=10).
+    pub scroll_speed_multiplier: Option<u8>,
+    /// Thumbwheel sensitivity (1..=10).
+    pub thumbwheel_sensitivity: Option<u8>,
+    /// Custom adjustment ID when `thumbwheel_mode` is `ThumbwheelMode::CustomAdjustment`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbwheel_adjustment_id: Option<String>,
+    /// Auto-mute haptics when battery drops at or below this percentage (0 = disabled).
+    pub haptic_battery_saver_pct: u8,
+    /// Automatically turn on Game Mode when a fullscreen game or game profile activates.
+    pub game_mode_auto_fullscreen: bool,
+    /// Saved custom Game Mode disabled-key presets.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub game_mode_presets: Vec<GameModePreset>,
+    /// Keyboard HID usage ID that acts as the G-Shift hold key (e.g. Caps Lock = 0x39).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gshift_trigger_key: Option<u8>,
+    /// Named custom LIGHTSYNC animations saved for this device.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub saved_animations: Vec<RgbAnimation>,
 }
 
 impl SavedDeviceSettings {
@@ -416,7 +440,12 @@ pub struct AppProfileRule {
     pub keycontrol: Vec<KeycontrolEntry>,
     /// `None` inherits the device setting.
     pub thumbwheel_mode: Option<ThumbwheelMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbwheel_adjustment_id: Option<String>,
     pub gesture_preset: Option<GesturePreset>,
+    /// Optional Game Mode override while this profile is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_mode_override: Option<bool>,
     /// `None` keeps the lighting of each device.
     pub lighting: Option<ProfileLighting>,
     #[serde(deserialize_with = "read_optional_ring")]
@@ -455,6 +484,10 @@ pub struct AppConfig {
     pub app_rings: BTreeMap<String, ActionsRingConfig>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub smart_actions: Vec<SmartAction>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub custom_adjustments: Vec<CustomAdjustmentConfig>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub favorite_action_ids: Vec<String>,
     pub flow: FlowConfig,
 }
 
@@ -528,6 +561,8 @@ impl Default for AppConfig {
             global_gshift_bindings: Bindings::new(),
             app_rings: BTreeMap::new(),
             smart_actions: Vec::new(),
+            custom_adjustments: Vec::new(),
+            favorite_action_ids: Vec::new(),
             flow: FlowConfig::default(),
             actions_ring: [
                 ("Copy", "Ctrl+C", system(Copy)),

@@ -110,7 +110,18 @@ impl Runs {
 
 /// Starts `action`, or stops it when it is a toggle that is already running. `source` is the
 /// control being held, if there is one.
-pub(super) fn start(shared: &Arc<Shared>, source: Option<Source>, mut action: SmartAction) {
+pub(super) fn start(shared: &Arc<Shared>, source: Option<Source>, action: SmartAction) {
+    start_nested(shared, source, action, 0)
+}
+pub(super) fn start_nested(
+    shared: &Arc<Shared>,
+    source: Option<Source>,
+    mut action: SmartAction,
+    depth: u8,
+) {
+    if depth > 6 {
+        return;
+    }
     let toggle = action.repeat_mode == MacroRepeatMode::Toggle;
     let signal = Arc::new(Signal::default());
     let key = match source {
@@ -140,7 +151,7 @@ pub(super) fn start(shared: &Arc<Shared>, source: Option<Source>, mut action: Sm
     let worker = {
         let (shared, key) = (shared.clone(), key.clone());
         move || {
-            run(&action, &signal, &mut Live(&shared));
+            run(&action, &signal, &mut Live(&shared, depth));
             if !signal.reached(Phase::Cancelled) {
                 executor::haptic(&shared, crate::types::HapticEvent::SmartActionDone);
             }
@@ -171,14 +182,14 @@ trait Sink {
     fn effect(&mut self, step: &SmartActionStep);
 }
 
-struct Live<'a>(&'a Arc<Shared>);
+struct Live<'a>(&'a Arc<Shared>, u8);
 
 impl Sink for Live<'_> {
     fn input(&mut self, events: &[INPUT]) {
         executor::send(events)
     }
     fn effect(&mut self, step: &SmartActionStep) {
-        executor::effect(self.0, step)
+        executor::effect(self.0, step, self.1)
     }
 }
 
@@ -309,7 +320,8 @@ fn run_steps(
             | Device { .. }
             | HapticPulse { .. }
             | SwitchProfile { .. }
-            | LightingPreset { .. } => sink.effect(step),
+            | LightingPreset { .. }
+            | Action { .. } => sink.effect(step),
         }
     }
     !signal.reached(limit)

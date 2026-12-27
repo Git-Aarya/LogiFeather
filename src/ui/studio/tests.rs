@@ -358,7 +358,21 @@ fn config() -> AppConfig {
             },
             ..Default::default()
         },
+        SmartAction {
+            id: "action-5".into(),
+            name: "Again and again".into(),
+            trigger: SmartActionTrigger::IntervalSecs { seconds: 90 },
+            steps: vec![Action {
+                action: Box::new(RemapAction::ToggleMicMute),
+            }],
+            ..Default::default()
+        },
     ];
+    config.custom_adjustments = vec![CustomAdjustmentConfig {
+        id: "adjustment-1".into(),
+        name: "Layers".into(),
+        ..Default::default()
+    }];
     let child = config.actions_ring[0].clone();
     config.actions_ring[2].folder_children = vec![child.clone(), child];
     config.actions_ring[2].label = "Clipboard".into();
@@ -439,9 +453,10 @@ fn snapshot(studio: &mut Studio, ui: &mut Ui, name: &str) {
 }
 
 const DEVICES: [&str; 3] = ["mouse:1", "keyboard:1", "gaming:1"];
-const PAGES: [Page; 9] = [
+const PAGES: [Page; 10] = [
     Page::Sensitivity,
     Page::Assignments,
+    Page::GameMode,
     Page::Ring,
     Page::Haptics,
     Page::Onboard,
@@ -462,7 +477,7 @@ fn each_device_shows_only_its_own_pages() {
     let mut data = data();
     let global = [Smart, Profiles, Settings];
     let with_global = |own: &[Page]| [own, &global[..]].concat();
-    let keyboard = with_global(&[Assignments, Lighting, Onboard]);
+    let keyboard = with_global(&[Assignments, GameMode, Lighting, Onboard]);
     assert_eq!(pages_of(&data, "keyboard:1"), keyboard);
     let productivity = with_global(&[Sensitivity, Assignments, Ring, Haptics]);
     assert_eq!(pages_of(&data, "mouse:1"), productivity);
@@ -474,6 +489,12 @@ fn each_device_shows_only_its_own_pages() {
     config.general.actions_ring_all_mice = true;
     let gaming = with_global(&[Sensitivity, Assignments, Onboard, Ring]);
     assert_eq!(pages_of(&data, "gaming:1"), gaming);
+    assert_eq!(pages_of(&data, "keyboard:1"), keyboard);
+
+    // A keyboard without the feature has no page for it.
+    let plain = &mut Rc::make_mut(&mut data.snapshots)[1];
+    (plain.keyboard_features, plain.disabled_keys) = (None, None);
+    let keyboard = with_global(&[Assignments, Lighting, Onboard]);
     assert_eq!(pages_of(&data, "keyboard:1"), keyboard);
 }
 
@@ -555,11 +576,7 @@ fn keys_are_assigned_per_layer() {
 fn game_mode_keys_are_chosen_on_the_drawing() {
     let data = data();
     let mut ui = Ui::new(canvas(1.0));
-    let start = || {
-        let mut studio = on_page(&data, Page::Assignments, "keyboard:1");
-        studio.picks_game_keys = true;
-        studio
-    };
+    let start = || on_page(&data, Page::GameMode, "keyboard:1");
     let disabled = |studio: &Studio| {
         let keyboard = &studio.data.snapshots[1];
         keyboard.disabled_keys.as_ref().unwrap().disabled.clone()
@@ -572,6 +589,504 @@ fn game_mode_keys_are_chosen_on_the_drawing() {
     assert_eq!(studio.key, None);
     press(&mut studio, &mut ui, key);
     assert_eq!(disabled(&studio), [0xE3, 0x65]);
+}
+
+/// Opens every menu on the page of `start` and chooses the entry that is `from_end` lines above
+/// the end of it, until `hit` finds what it looks for.
+fn choose_somewhere(start: impl Fn() -> Studio, from_end: usize, hit: impl Fn(&Studio) -> bool) {
+    let mut ui = Ui::new(canvas(1.0));
+    settle(&mut start(), &mut ui);
+    let areas = ui.hot_areas();
+    let found = areas.into_iter().any(|area| {
+        let mut trial = start();
+        ui.close_menu();
+        settle(&mut trial, &mut ui);
+        press(&mut trial, &mut ui, area);
+        let rows = ui.hot_areas();
+        if ui.menu_open() && rows.len() >= from_end {
+            press(&mut trial, &mut ui, rows[rows.len() - from_end]);
+        }
+        hit(&trial)
+    });
+    assert!(found, "one of the menus does it");
+}
+
+/// [`on_page`], scrolled down to where the wanted control is.
+fn scrolled(data: &DeckData, page: Page, device: &str, scroll: f32) -> Studio {
+    let mut studio = on_page(data, page, device);
+    (studio.max_scroll, studio.scroll) = (scroll, scroll);
+    studio
+}
+
+#[test]
+fn game_mode_presets_are_applied_saved_and_deleted() {
+    let data = data();
+    let mut ui = Ui::new(canvas(1.0));
+    let start = || {
+        let mut studio = scrolled(&data, Page::GameMode, "keyboard:1", 400.0);
+        studio.new_name = "Raid".into();
+        studio
+    };
+    settle(&mut start(), &mut ui);
+    let disabled = |studio: &Studio| {
+        let keyboard = &studio.data.snapshots[1];
+        keyboard.disabled_keys.as_ref().unwrap().disabled.clone()
+    };
+    // Windows key, Menu, left Alt and Caps Lock. The keyboard has no room for a fifth key.
+    find_area(&mut ui, start, |s| disabled(s) == [0xE3, 0x65, 0xE2, 0x39]);
+
+    let presets = |studio: &Studio| studio.saved("keyboard:1").game_mode_presets;
+    let save = find_area(&mut ui, start, |s| !presets(s).is_empty());
+    let mut studio = start();
+    settle(&mut studio, &mut ui);
+    press(&mut studio, &mut ui, save);
+    let expected = GameModePreset {
+        name: "Raid".into(),
+        disabled_keys: vec![0xE3, 0x65],
+    };
+    assert_eq!(presets(&studio), [expected]);
+    assert_eq!(studio.new_name, "");
+    // Without a name, nothing is saved.
+    press(&mut studio, &mut ui, save);
+    assert_eq!(presets(&studio).len(), 1);
+}
+
+#[test]
+fn gshift_has_a_switch_and_a_key_of_its_own() {
+    let data = data();
+    let start = || on_page(&data, Page::Assignments, "keyboard:1");
+    let mut ui = Ui::new(canvas(1.0));
+    find_area(&mut ui, start, |studio| studio.layer == KeycontrolLayer::GShift);
+    let key = |studio: &Studio| studio.saved("keyboard:1").gshift_trigger_key;
+    // The six choices end with Pause.
+    for (from_end, usage) in [(5, 0x39), (4, 0xE6), (3, 0x65), (2, 0xE4), (1, 0x48)] {
+        choose_somewhere(start, from_end, |studio| key(studio) == Some(usage));
+    }
+}
+
+#[test]
+fn macros_are_assigned_and_removed_with_a_click() {
+    let data = data();
+    let mut ui = Ui::new(canvas(1.0));
+    let start = || {
+        let mut studio = on_page(&data, Page::Assignments, "keyboard:1");
+        studio.key_tab = keycontrol::Tab::Macros;
+        studio.macro_id = Some("action-4".into());
+        studio
+    };
+    let assigned = |studio: &Studio| {
+        let entries = studio.saved("keyboard:1").keycontrol;
+        let entry = entries.into_iter().find(|e| e.usage == 0x14);
+        entry.map(|e| (e.layer, e.action))
+    };
+    let key = find_area(&mut ui, start, |studio| assigned(studio).is_some());
+    let mut studio = start();
+    settle(&mut studio, &mut ui);
+    press(&mut studio, &mut ui, key);
+    let id = "action-4".into();
+    let expected = (KeycontrolLayer::Base, RemapAction::SmartAction { id });
+    assert_eq!(assigned(&studio), Some(expected));
+    press(&mut studio, &mut ui, key);
+    assert_eq!(assigned(&studio), None);
+}
+
+#[test]
+fn ready_made_animations_play_with_one_click() {
+    let mut data = data();
+    let keyboard = &mut Rc::make_mut(&mut data.snapshots)[1];
+    keyboard.lighting.as_mut().unwrap().effect = RgbEffectKind::CustomAnimation;
+    let mut ui = Ui::new(canvas(1.0));
+    let start = || {
+        let mut studio = on_page(&data, Page::Lighting, "keyboard:1");
+        studio.new_name = "Mine".into();
+        studio
+    };
+    let saved = |studio: &Studio| studio.saved("keyboard:1");
+    let fire = find_area(&mut ui, start, |s| saved(s).custom_animation.name == "Fire");
+    let mut studio = start();
+    settle(&mut studio, &mut ui);
+    press(&mut studio, &mut ui, fire);
+    let animation = saved(&studio).custom_animation;
+    assert_eq!(animation.frames.len(), 8);
+    assert!(animation.frames.iter().all(|frame| !frame.keys.is_empty()));
+
+    let save = find_area(&mut ui, start, |s| !saved(s).saved_animations.is_empty());
+    press(&mut studio, &mut ui, save);
+    let kept = saved(&studio).saved_animations;
+    assert_eq!((kept.len(), kept[0].name.as_str()), (1, "Mine"));
+    assert_eq!(kept[0].frames, animation.frames);
+}
+
+#[test]
+fn power_saving_times_are_stored() {
+    let data = data();
+    let saved = |studio: &Studio| studio.saved("keyboard:1");
+    let lighting = || scrolled(&data, Page::Lighting, "keyboard:1", 700.0);
+    let mut ui = Ui::new(canvas(1.0));
+    settle(&mut lighting(), &mut ui);
+    choose_somewhere(lighting, 6, |s| saved(s).inactivity_dim_secs == Some(60));
+    choose_somewhere(lighting, 5, |s| saved(s).inactivity_sleep_secs == Some(300));
+    let haptics = || on_page(&data, Page::Haptics, "mouse:1");
+    let level = |studio: &Studio| studio.saved("mouse:1").haptic_battery_saver_pct;
+    choose_somewhere(haptics, 1, |s| level(s) == 20);
+    choose_somewhere(haptics, 4, |s| level(s) == 5);
+}
+
+#[test]
+fn profiles_can_decide_about_game_mode_and_the_wheel() {
+    let mut data = data();
+    let profile = &mut Rc::make_mut(&mut data.config).app_profiles[0];
+    profile.thumbwheel_mode = Some(ThumbwheelMode::CustomAdjustment);
+    let mut ui = Ui::new(canvas(1.0));
+    let start = || scrolled(&data, Page::Profiles, "keyboard:1", 300.0);
+    settle(&mut start(), &mut ui);
+    let profile = |studio: &Studio| studio.data.config.app_profiles[0].clone();
+    for wanted in [Some(true), Some(false)] {
+        find_area(&mut ui, start, |s| profile(s).game_mode_override == wanted);
+    }
+    choose_somewhere(start, 1, |studio| {
+        profile(studio).thumbwheel_adjustment_id.as_deref() == Some("adjustment-1")
+    });
+}
+
+#[test]
+fn smart_actions_start_on_a_timer_and_run_any_action() {
+    let data = data();
+    let mut ui = Ui::new(canvas(1.0));
+    let start = || {
+        let mut studio = on_page(&data, Page::Smart, "mouse:1");
+        studio.smart_id = Some("action-3".into());
+        studio
+    };
+    let action = |studio: &Studio| studio.data.config.smart_action("action-3").unwrap().clone();
+    let trigger = SmartActionTrigger::IntervalSecs { seconds: 600 };
+    find_area(&mut ui, start, |studio| action(studio).trigger == trigger);
+
+    // The step only exists once an action was chosen for it.
+    let mut studio = start();
+    let at = |index| StepRef {
+        action: "action-3".into(),
+        on_release: false,
+        index,
+    };
+    for (index, chosen) in [
+        (0, RemapAction::ToggleMicMute),
+        (0, RemapAction::ToggleGameMode),
+        (1, RemapAction::ToggleMicMute),
+    ] {
+        studio.apply_choice(picker::Target::Step(at(index)), chosen.clone());
+        settle(&mut studio, &mut ui);
+        let steps = action(&studio).steps;
+        let last = SmartActionStep::Action {
+            action: Box::new(chosen),
+        };
+        assert_eq!((steps.len(), steps.last()), (index + 1, Some(&last)));
+    }
+}
+
+fn on_back_button() -> picker::Target {
+    picker::Target::Control(assignments::Binding {
+        device_id: "mouse:1".into(),
+        scope: Scope::Device,
+        gshift: false,
+        trigger: LogicalTrigger::MouseBack,
+    })
+}
+
+/// The picker for a mouse button that has `action` now.
+fn choosing(data: &DeckData, action: &RemapAction) -> Studio {
+    let mut studio = on_page(data, Page::Assignments, "mouse:1");
+    studio.picker = Some(picker::Picker::new(on_back_button(), "Back", action));
+    studio
+}
+
+/// One action for every editor.
+fn edited_actions() -> Vec<(&'static str, RemapAction)> {
+    use RemapAction::*;
+    let steps = vec![ToggleMicMute, ToggleGameMode, OpenActionsRing];
+    let state = |label: &str| MultiToggleState {
+        label: label.into(),
+        action: ToggleMicMute,
+        ..Default::default()
+    };
+    vec![
+        (
+            "keys",
+            KeyChord {
+                modifiers: vec![KeyMod::Ctrl, KeyMod::Shift],
+                key: "P".into(),
+            },
+        ),
+        (
+            "text",
+            TextMacro {
+                text: "Hello".into(),
+            },
+        ),
+        ("character", PasteUnicode { codepoint: 0x2014 }),
+        (
+            "program",
+            LaunchCommand {
+                program: "notepad.exe".into(),
+                args: vec!["a b.txt".into()],
+            },
+        ),
+        (
+            "path",
+            OpenPath {
+                path: "C:\\Projects".into(),
+            },
+        ),
+        (
+            "website",
+            OpenUrl {
+                url: "example.com".into(),
+            },
+        ),
+        (
+            "sound",
+            PlaySound {
+                path: String::new(),
+            },
+        ),
+        (
+            "click",
+            MouseClick {
+                button: MouseButtonKind::Left,
+                clicks: ClickCount::Double,
+                x: Some(100),
+                y: Some(200),
+            },
+        ),
+        ("scroll", MouseScrollAction { dx: 0, dy: 3 }),
+        (
+            "move",
+            MouseMove {
+                mode: MouseMoveMode::Absolute,
+                x: 10,
+                y: 20,
+            },
+        ),
+        (
+            "script",
+            RunShell {
+                command: "clean.py".into(),
+                shell: "python.exe".into(),
+                hidden: true,
+                copy_output: false,
+            },
+        ),
+        (
+            "request",
+            HttpWebhook {
+                method: HttpMethod::Post,
+                url: "https://example.com/hook".into(),
+                body: "{}".into(),
+                copy_response: false,
+            },
+        ),
+        (
+            "steps",
+            MultiAction {
+                name: "Start".into(),
+                steps,
+                delay_ms: 100,
+            },
+        ),
+        (
+            "toggle",
+            MultiToggle {
+                id: "toggle-7".into(),
+                name: "Meeting".into(),
+                states: ["On", "Off", "Away"].map(state).into(),
+            },
+        ),
+        (
+            "delay",
+            DelayedAction {
+                delay_secs: 90,
+                action: Box::new(ToggleMicMute),
+                repeat: true,
+            },
+        ),
+        (
+            "toast",
+            ShowToast {
+                title: "Break".into(),
+                message: String::new(),
+            },
+        ),
+        (
+            "settings",
+            WindowsSetting {
+                page: WindowsSettingPage::Custom("ms-settings:network-proxy".into()),
+            },
+        ),
+        (
+            "timer",
+            Widget {
+                action: WidgetAction::TimerStart {
+                    seconds: 1500,
+                    label: "Focus".into(),
+                },
+            },
+        ),
+        (
+            "dpi",
+            Device {
+                action: DeviceControlAction::SetDpi(1200),
+            },
+        ),
+        (
+            "volume",
+            SystemControl {
+                action: SystemControlAction::VolumeSet(30),
+            },
+        ),
+        (
+            "translate",
+            AiAction {
+                action: AiPromptAction::TranslateClipboard {
+                    language: "French".into(),
+                },
+            },
+        ),
+        (
+            "prompt",
+            AiAction {
+                action: AiPromptAction::CustomPrompt {
+                    prompt: "Make a list".into(),
+                },
+            },
+        ),
+    ]
+}
+
+#[test]
+fn click_every_editor() {
+    let actions = edited_actions();
+    std::thread::scope(|scope| {
+        for part in actions.chunks(6) {
+            scope.spawn(move || {
+                let data = data();
+                for (name, action) in part {
+                    click_all_areas(&format!("editor-{name}"), || choosing(&data, action));
+                }
+            });
+        }
+    });
+}
+
+fn chosen_for_back(studio: &Studio) -> Option<RemapAction> {
+    let key = trigger_to_key(LogicalTrigger::MouseBack);
+    studio.saved("mouse:1").bindings.get(&key).cloned()
+}
+
+#[test]
+fn editors_assign_complete_actions() {
+    let data = data();
+    let mut ui = Ui::new(canvas(1.0));
+    for (name, action) in edited_actions() {
+        let start = || choosing(&data, &action);
+        find_area(&mut ui, start, |studio| {
+            let chosen = chosen_for_back(studio);
+            let complete = match &action {
+                // The beginning of the address is filled in.
+                RemapAction::OpenUrl { .. } => RemapAction::OpenUrl {
+                    url: "https://example.com".into(),
+                },
+                action => action.clone(),
+            };
+            assert!(chosen.is_none() || chosen == Some(complete), "{name}: {chosen:?}");
+            chosen.is_some()
+        });
+    }
+}
+
+#[test]
+fn typing_searches_all_actions() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_BACK, VK_F1, VK_RETURN};
+    let data = data();
+    let mut ui = Ui::new(canvas(1.0));
+    let mut studio = choosing(&data, &RemapAction::Passthrough);
+    settle(&mut studio, &mut ui);
+    assert!(studio.is_capturing());
+    // Enter does nothing before there is a result, and other keys type nothing.
+    studio.key_pressed(VK_RETURN.0, Vec::new());
+    studio.key_pressed(VK_F1.0, Vec::new());
+    for key in b"MUTEX" {
+        studio.key_pressed((*key).into(), Vec::new());
+    }
+    studio.key_pressed(VK_BACK.0, Vec::new());
+    settle(&mut studio, &mut ui);
+    assert!(studio.picker.is_some());
+    studio.key_pressed(VK_RETURN.0, Vec::new());
+    settle(&mut studio, &mut ui);
+    assert!(studio.picker.is_none() && !studio.is_capturing());
+    let chosen = chosen_for_back(&studio).expect("the first result was assigned");
+    let label = action_label(&studio.data.config, &chosen).to_lowercase();
+    assert!(label.contains("mute"), "{label}");
+
+    // Escape leaves the search first, and then the picker.
+    let mut studio = choosing(&data, &RemapAction::Passthrough);
+    studio.key_pressed(b'M'.into(), Vec::new());
+    assert!(studio.escape() && studio.picker.is_some());
+    assert!(studio.escape() && studio.picker.is_none());
+    assert!(!studio.escape());
+}
+
+#[test]
+fn favorites_are_starred_and_unstarred() {
+    let data = data();
+    let mut ui = Ui::new(canvas(1.0));
+    let start = || choosing(&data, &RemapAction::ToggleGameMode);
+    let favorites = |studio: &Studio| studio.data.config.favorite_action_ids.clone();
+    let star = find_area(&mut ui, start, |studio| !favorites(studio).is_empty());
+    let mut studio = start();
+    settle(&mut studio, &mut ui);
+    press(&mut studio, &mut ui, star);
+    assert_eq!(favorites(&studio).len(), 1);
+    assert!(studio.picker.is_some(), "the picker stays open");
+    press(&mut studio, &mut ui, star);
+    assert!(favorites(&studio).is_empty());
+}
+
+#[test]
+fn a_part_of_an_action_is_chosen_in_a_picker_of_its_own() {
+    use super::editor::Part;
+    let data = data();
+    let steps = |studio: &Studio| {
+        let draft = studio.picker.as_ref().and_then(|p| p.draft.as_ref());
+        match draft {
+            Some(RemapAction::MultiAction { steps, .. }) => steps.clone(),
+            other => panic!("{other:?}"),
+        }
+    };
+    let list = RemapAction::MultiAction {
+        name: String::new(),
+        steps: vec![RemapAction::ToggleMicMute],
+        delay_ms: 0,
+    };
+    let mut ui = Ui::new(canvas(1.0));
+    let start = || choosing(&data, &list);
+    // The picker for a new step has no draft, because there is no action yet.
+    let is_open = |studio: &Studio| {
+        let picker = studio.picker.as_ref();
+        picker.is_some_and(|p| p.draft.is_none() && p.is_for(Part::Step(1)))
+    };
+    let add = find_area(&mut ui, start, is_open);
+    let mut studio = start();
+    settle(&mut studio, &mut ui);
+    press(&mut studio, &mut ui, add);
+    for key in b"MUTE" {
+        studio.key_pressed((*key).into(), Vec::new());
+    }
+    studio.key_pressed(0x0D, Vec::new());
+    settle(&mut studio, &mut ui);
+    assert_eq!(steps(&studio).len(), 2);
+    // Going back from the picker for a part keeps the list as it is.
+    press(&mut studio, &mut ui, add);
+    assert_eq!(chosen_for_back(&studio), None);
 }
 
 #[test]
@@ -656,47 +1171,22 @@ fn every_page_settles_at_every_scale() {
 
 #[test]
 fn sheets_menus_and_editors() {
-    use super::assignments::Binding;
-    use super::picker::{Picker, Target};
+    use super::picker::Picker;
     let data = data();
     let mut ui = Ui::new(canvas(1.25));
     let mut show = |studio: &mut Studio, name: &str| snapshot(studio, &mut ui, name);
-    for action in [
-        RemapAction::KeyChord {
-            modifiers: vec![KeyMod::Ctrl, KeyMod::Shift],
-            key: "P".into(),
-        },
-        RemapAction::SmartAction {
-            id: "action-1".into(),
-        },
-        RemapAction::DpiCycleUp,
-        RemapAction::System {
-            action: SysAction::Copy,
-        },
-        RemapAction::LaunchCommand {
-            program: "notepad.exe".into(),
-            args: vec!["a b.txt".into()],
-        },
-        RemapAction::ToggleGameMode,
-        RemapAction::Plugin {
-            action: PluginAction::VscodeQuickOpen,
-        },
-        RemapAction::RingDial {
-            dial: RingDialKind::Zoom,
-            step: 1,
-        },
-    ] {
-        let mut studio = on_page(&data, Page::Assignments, "mouse:1");
-        let target = Target::Control(Binding {
-            device_id: "mouse:1".into(),
-            scope: Scope::Device,
-            gshift: false,
-            trigger: LogicalTrigger::MouseBack,
-        });
-        studio.picker = Some(Picker::new(target, "Back", &action));
-        let name = action_icon_name(&action);
-        show(&mut studio, &format!("Picker-{name}"));
+    for (name, action) in edited_actions() {
+        show(&mut choosing(&data, &action), &format!("Editor-{name}"));
     }
+    let mut studio = choosing(&data, &RemapAction::ToggleGameMode);
+    show(&mut studio, "Picker-category");
+    let picker = Picker::new(on_back_button(), "Back", &RemapAction::Passthrough);
+    studio.picker = Some(picker);
+    show(&mut studio, "Picker-all");
+    for key in b"MUTE" {
+        studio.key_pressed((*key).into(), Vec::new());
+    }
+    show(&mut studio, "Picker-search");
     let mut studio = on_page(&data, Page::Assignments, "mouse:1");
     studio.control = Some(LogicalTrigger::GestureButton);
     show(&mut studio, "Gesture");
@@ -707,9 +1197,14 @@ fn sheets_menus_and_editors() {
     studio.key = Some(0x05);
     studio.layer = KeycontrolLayer::CtrlMod;
     show(&mut studio, "Keycontrol-ctrl");
-    studio.picks_game_keys = true;
-    show(&mut studio, "Keycontrol-game");
-    for id in ["action-3", "action-4"] {
+    for tab in [keycontrol::Tab::Functions, keycontrol::Tab::Macros] {
+        studio.key_tab = tab;
+        show(&mut studio, &format!("Keycontrol-{tab:?}"));
+    }
+    studio.layer = KeycontrolLayer::GShift;
+    studio.key_tab = keycontrol::Tab::Keys;
+    show(&mut studio, "Keycontrol-gshift");
+    for id in ["action-3", "action-4", "action-5"] {
         let mut studio = on_page(&data, Page::Smart, "mouse:1");
         studio.smart_id = Some(id.into());
         show(&mut studio, &format!("Smart-{id}"));
@@ -785,16 +1280,22 @@ fn click_everything(page: Page) {
 
 fn click_device_page(page: Page, device: &str) {
     let data = data();
-    if !pages_of(&data, device).contains(&page) {
-        return;
+    if pages_of(&data, device).contains(&page) {
+        let name = format!("{page:?}-{}", &device[..5]);
+        click_all_areas(&name, || on_page(&data, page, device));
     }
-    let name = format!("logifeather-{}-{page:?}-{}.toml", std::process::id(), &device[..5]);
+}
+
+/// Clicks on everything that `open` shows, each time from the start. The settings have to stay
+/// valid.
+fn click_all_areas(name: &str, open: impl Fn() -> Studio) {
+    let name = format!("logifeather-{}-{name}.toml", std::process::id());
     let file = std::env::temp_dir().join(name);
     let mut ui = Ui::new(canvas(1.0));
     let mut offset = 0.0;
     loop {
         let start = |ui: &mut Ui| {
-            let mut studio = on_page(&data, page, device);
+            let mut studio = open();
             ui.mouse = (-999.0, -999.0);
             ui.close_menu();
             settle(&mut studio, ui);
@@ -834,6 +1335,7 @@ macro_rules! click_tests {
 click_tests! {
     click_sensitivity => Sensitivity,
     click_assignments => Assignments,
+    click_game_mode => GameMode,
     click_haptics => Haptics,
     click_onboard => Onboard,
     click_lighting => Lighting,

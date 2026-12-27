@@ -6,6 +6,7 @@
 //! both tap-to-toggle and hold-and-flick selection without ever stealing keyboard focus.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::f32::consts::TAU;
 use std::sync::Once;
 use std::time::{Duration, Instant};
@@ -86,6 +87,12 @@ enum Outcome {
     Closed,
 }
 
+#[derive(Debug, PartialEq)]
+enum DialStep {
+    BuiltIn(RingDialKind, i8),
+    Custom(String, i8),
+}
+
 struct Ring {
     ui: Ui,
     bubbles: Vec<ActionsRingSlice>,
@@ -94,7 +101,8 @@ struct Ring {
     pointer: (f32, f32),
     hovered: Spot,
     choice: Option<ActionsRingSlice>,
-    pending_dial: Option<(RingDialKind, i8)>,
+    // Each posted controller message consumes one step in arrival order.
+    pending_steps: VecDeque<DialStep>,
     /// Visual feedback offset (in steps) on the currently scrolled dial bubble.
     dial_visual_ticks: i32,
     opened_at: Instant,
@@ -111,7 +119,7 @@ impl Ring {
             pointer: (-999.0, -999.0),
             hovered: Spot::Outside,
             choice: None,
-            pending_dial: None,
+            pending_steps: VecDeque::new(),
             dial_visual_ticks: 0,
             opened_at: Instant::now(),
             folder_opened: None,
@@ -172,11 +180,33 @@ impl Ring {
         }
     }
 
+    fn take_dial_step(&mut self) -> Option<(RingDialKind, i8)> {
+        let DialStep::BuiltIn(dial, step) = *self.pending_steps.front()? else {
+            return None;
+        };
+        self.pending_steps.pop_front();
+        Some((dial, step))
+    }
+
+    fn take_custom_dial_step(&mut self) -> Option<(String, i8)> {
+        if !matches!(self.pending_steps.front(), Some(DialStep::Custom(..))) {
+            return None;
+        }
+        let DialStep::Custom(id, step) = self.pending_steps.pop_front()? else {
+            return None;
+        };
+        Some((id, step))
+    }
+
     fn wheel(&mut self, delta: i16) -> Outcome {
         let Spot::Bubble(i) = self.hovered else {
             return Outcome::Nothing;
         };
-        let Some(dial) = self.entries().get(i).and_then(|b| b.dial) else {
+        let Some((dial, custom_id)) = self
+            .entries()
+            .get(i)
+            .map(|b| (b.dial, b.custom_adjustment_id.clone()))
+        else {
             return Outcome::Nothing;
         };
         let step = if delta > 0 {
@@ -186,9 +216,17 @@ impl Ring {
         } else {
             return Outcome::Nothing;
         };
-        self.dial_visual_ticks = (self.dial_visual_ticks + i32::from(step)).clamp(-12, 12);
-        self.pending_dial = Some((dial, step));
-        Outcome::DialStepped
+        if let Some(dial) = dial {
+            self.dial_visual_ticks = (self.dial_visual_ticks + i32::from(step)).clamp(-12, 12);
+            self.pending_steps.push_back(DialStep::BuiltIn(dial, step));
+            return Outcome::DialStepped;
+        }
+        if let Some(id) = custom_id {
+            self.dial_visual_ticks = (self.dial_visual_ticks + i32::from(step)).clamp(-12, 12);
+            self.pending_steps.push_back(DialStep::Custom(id, step));
+            return Outcome::DialStepped;
+        }
+        Outcome::Nothing
     }
 
     /// Hold-and-Flick release: if held >= 180ms and hovering a bubble, activate it immediately.
@@ -629,7 +667,11 @@ impl ActionsRingOverlay {
     }
 
     pub fn take_dial_step(&mut self) -> Option<(RingDialKind, i8)> {
-        with_overlay(|overlay| overlay.ring.pending_dial.take()).flatten()
+        with_overlay(|overlay| overlay.ring.take_dial_step()).flatten()
+    }
+
+    pub fn take_custom_dial_step(&mut self) -> Option<(String, i8)> {
+        with_overlay(|overlay| overlay.ring.take_custom_dial_step()).flatten()
     }
 
     /// Called when the physical button that summoned the ring is released (Hold-and-Flick mode).
@@ -828,15 +870,52 @@ mod tests {
         let mut ring = ring(1.0);
         ring.hover(at(0));
         assert_eq!(ring.wheel(120), Outcome::DialStepped);
-        assert_eq!(ring.pending_dial.take(), Some((RingDialKind::Volume, 1)));
+        assert_eq!(ring.take_dial_step(), Some((RingDialKind::Volume, 1)));
         assert_eq!(ring.wheel(-120), Outcome::DialStepped);
-        assert_eq!(ring.pending_dial.take(), Some((RingDialKind::Volume, -1)));
+        assert_eq!(ring.take_dial_step(), Some((RingDialKind::Volume, -1)));
 
         // Quick release (<180ms) stays open; held release (>=180ms) chooses hovered bubble.
         assert_eq!(ring.release_trigger(), Outcome::Nothing);
         ring.opened_at = Instant::now() - Duration::from_millis(250);
         assert_eq!(ring.release_trigger(), Outcome::Chosen);
         assert!(ring.choice.is_some());
+    }
+
+    #[test]
+    fn bursts_keep_dial_steps_in_order() {
+        let mut ring = ring(1.0);
+        ring.hover(at(0));
+        ring.wheel(120);
+        ring.wheel(-120);
+        ring.bubbles[0].dial = None;
+        ring.bubbles[0].custom_adjustment_id = Some("dial".into());
+        ring.wheel(-120);
+        ring.wheel(120);
+        assert_eq!(ring.take_custom_dial_step(), None);
+        assert_eq!(ring.take_dial_step(), Some((RingDialKind::Volume, 1)));
+        assert_eq!(ring.take_dial_step(), Some((RingDialKind::Volume, -1)));
+        assert_eq!(ring.take_dial_step(), None);
+        assert_eq!(ring.take_custom_dial_step(), Some(("dial".into(), -1)));
+        assert_eq!(ring.take_custom_dial_step(), Some(("dial".into(), 1)));
+        assert!(ring.pending_steps.is_empty());
+    }
+
+    #[test]
+    fn custom_adjustment_dial_wheel_emits_custom_step() {
+        let mut ring = ring(1.0);
+        ring.bubbles[0].dial = None;
+        ring.bubbles[0].custom_adjustment_id = Some("my-encoder".to_owned());
+        ring.hover(at(0));
+        assert_eq!(ring.wheel(120), Outcome::DialStepped);
+        assert_eq!(
+            ring.take_custom_dial_step(),
+            Some(("my-encoder".to_owned(), 1))
+        );
+        assert_eq!(ring.wheel(-120), Outcome::DialStepped);
+        assert_eq!(
+            ring.take_custom_dial_step(),
+            Some(("my-encoder".to_owned(), -1))
+        );
     }
 
     #[test]

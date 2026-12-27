@@ -1,20 +1,71 @@
-//! KEYCONTROL: actions for every key of a keyboard on six layers, and the keys that Game Mode
-//! turns off.
+//! KEYCONTROL: actions for every key of a keyboard on six layers.
 
 use super::assignments::silhouette_of;
 use super::picker::{Picker, Target};
 use super::*;
 use crate::config::{trigger_to_key, AppProfileRule, Bindings};
-use crate::types::{
-    ControlHotspot, DeviceKind, DisabledKeysState, KeycontrolEntry, SilhouetteKind,
-};
+use crate::types::{ControlHotspot, DeviceKind, KeycontrolEntry, SilhouetteKind};
 use crate::ui::{art, keys};
 
-const KEY: Rgba = Rgba::hex(0x2C303A);
-const KEY_HOVER: Rgba = Rgba::hex(0x4B5162);
+pub(super) const KEY: Rgba = Rgba::hex(0x2C303A);
+pub(super) const KEY_HOVER: Rgba = Rgba::hex(0x4B5162);
+pub(super) const KEY_DIM: Rgba = Rgba::hex(0x17191D);
 const KEY_ASSIGNED: Rgba = Rgba::hex(0x16296B);
-const KEY_DIM: Rgba = Rgba::hex(0x17191D);
-const KEY_OFF: Rgba = Rgba::hex(0x8C2430);
+
+const F1: u8 = 0x3A;
+const GSHIFT_CARD_H: f32 = 84.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Tab {
+    Keys,
+    Functions,
+    Macros,
+}
+
+impl Tab {
+    const ALL: [(Self, &'static str); 3] = [
+        (Self::Keys, "All Keys"),
+        (Self::Functions, "Function Keys"),
+        (Self::Macros, "Macros"),
+    ];
+}
+
+/// Keys that can activate G-Shift while they are held.
+const GSHIFT_KEYS: [(&str, Option<u8>); 6] = [
+    ("None", None),
+    ("Caps Lock", Some(0x39)),
+    ("Right Alt", Some(0xE6)),
+    ("Menu", Some(0x65)),
+    ("Right Ctrl", Some(0xE4)),
+    ("Pause", Some(0x48)),
+];
+
+/// Dots on a key that show on which layers it has an action.
+const BADGES: [(Rgba, &str, &[KeycontrolLayer]); 4] = [
+    (COLOR_ACCENT_TEXT, "Base", &[KeycontrolLayer::Base]),
+    (COLOR_WARNING, "G-Shift", &[KeycontrolLayer::GShift]),
+    (COLOR_SUCCESS, "Layer 2", &[KeycontrolLayer::Layer2]),
+    (
+        Rgba::hex(0xB48CFF),
+        "With Shift, Ctrl or Alt",
+        &[
+            KeycontrolLayer::ShiftMod,
+            KeycontrolLayer::CtrlMod,
+            KeycontrolLayer::AltMod,
+        ],
+    ),
+];
+
+fn layer_badges(key: &KeyBinding, config: &AppConfig) -> [Option<Rgba>; 4] {
+    BADGES.map(|(color, _, layers)| {
+        let mut key = key.clone();
+        let assigned = layers.iter().any(|layer| {
+            key.layer = *layer;
+            key.is_assigned(config)
+        });
+        assigned.then_some(color)
+    })
+}
 
 /// Where the action of a key is stored.
 #[derive(Debug, Clone, PartialEq)]
@@ -38,7 +89,7 @@ pub(super) enum Origin {
 /// The control that older configurations use for a function key. The keyboard reports such a key
 /// to this program instead of typing it, so KEYCONTROL never sees it.
 fn old_trigger(usage: u8) -> Option<LogicalTrigger> {
-    let index = usage.checked_sub(0x3A).filter(|i| *i < 12)?;
+    let index = usage.checked_sub(F1).filter(|i| *i < 12)?;
     Some(LogicalTrigger::HidppCid(0xE0 + u16::from(index)))
 }
 
@@ -79,6 +130,15 @@ impl KeyBinding {
         let old_key = old_trigger(self.usage).map(trigger_to_key);
         entries.iter().any(|e| self.is_for(e, self.layer))
             || old.zip(old_key).is_some_and(|(old, key)| old.contains_key(&key))
+    }
+
+    /// Whether the key has an action of its own on this layer, here or in a more general place.
+    fn is_assigned(&self, config: &AppConfig) -> bool {
+        let profile = self.profile_in(config).map(|p| &p.keycontrol);
+        let device = config.devices.get(&self.device_id).map(|d| &d.keycontrol);
+        let mut entries = [profile, device].into_iter().flatten().flatten();
+        let has_old_layer = matches!(self.layer, KeycontrolLayer::Base | KeycontrolLayer::GShift);
+        entries.any(|e| self.is_for(e, self.layer)) || has_old_layer && self.old(config).is_some()
     }
 
     fn is_for(&self, entry: &KeycontrolEntry, layer: KeycontrolLayer) -> bool {
@@ -178,7 +238,7 @@ impl KeyBinding {
 }
 
 /// Name of a key together with what activates its layer.
-fn key_title(usage: u8, layer: KeycontrolLayer) -> String {
+pub(super) fn key_title(usage: u8, layer: KeycontrolLayer) -> String {
     let name = keys::usage_name(usage).map_or_else(|| format!("Key {usage:#04x}"), str::to_owned);
     match layer {
         KeycontrolLayer::Base => name,
@@ -194,7 +254,7 @@ fn layer_hint(layer: KeycontrolLayer) -> &'static str {
     match layer {
         KeycontrolLayer::Base => "Click a key to give it another action.",
         KeycontrolLayer::GShift => {
-            "Applies while a button or key with the action G-Shift is held. Other keys keep their \
+            "Applies while the G-Shift key or a button with that action is held. Other keys keep their \
              base action."
         }
         KeycontrolLayer::Layer2 => {
@@ -240,40 +300,93 @@ impl Studio {
         if self.scope == Scope::Global {
             self.scope = Scope::Device;
         }
-        self.picks_game_keys &= device.disabled_keys.is_some();
-        if device.disabled_keys.is_some() {
-            let modes = RectF::xywh(x + w - 240.0, y, 240.0, 32.0);
-            let options = [
-                ("Assign keys", !self.picks_game_keys),
-                ("Game Mode keys", self.picks_game_keys),
-            ];
-            if let Some(i) = ui.segmented(modes, &options) {
-                self.picks_game_keys = i == 1;
-            }
+        self.scope_menu(ui, config, (x, y), false);
+        let tabs = RectF::xywh(x + w - 390.0, y, 390.0, 32.0);
+        let options = Tab::ALL.map(|(tab, name)| (name, tab == self.key_tab));
+        if let Some(i) = ui.segmented(tabs, &options) {
+            self.key_tab = Tab::ALL[i].0;
         }
-        let mut y = if let (true, Some(state)) = (self.picks_game_keys, &device.disabled_keys) {
-            let title = RectF::xywh(x + 2.0, y, 300.0, 32.0);
-            let text = "Keys that Game Mode turns off";
-            ui.text(title, text, F::Heading, COLOR_TEXT_PRIMARY, Left);
-            let y = self.device_notice(ui, device, (x, y + 32.0 + GAP, w));
-            self.game_keys_card(ui, device, state, (x, y, w))
-        } else {
-            self.scope_menu(ui, config, (x, y), false);
-            let y = self.remapping_notice(ui, config, (x, y + 32.0 + GAP, w));
-            let y = self.keys_card(ui, config, device, (x, y, w));
-            let y = self.key_inspector(ui, config, device, (x, y, w));
-            self.device_notice(ui, device, (x, y, w))
+        let y = self.remapping_notice(ui, config, (x, y + 32.0 + GAP, w));
+        let y = self.gshift_card(ui, device, (x, y, w));
+        let y = match self.key_tab {
+            Tab::Keys => {
+                let y = self.keys_card(ui, config, device, (x, y, w));
+                self.key_inspector(ui, config, device, (x, y, w))
+            }
+            Tab::Functions => {
+                let y = self.device_notice(ui, device, (x, y, w));
+                self.function_card(ui, config, device, (x, y, w))
+            }
+            Tab::Macros => {
+                let y = self.macros_card(ui, config, device, (x, y, w));
+                self.adjustments_card(ui, config, (x, y, w))
+            }
         };
         let mut columns = Columns::new((x, y, w));
-        if device.keyboard_features.is_some() {
-            columns.place(|at| self.keyboard_card(ui, device, at));
-        }
         if device.host_switch.is_some() {
             columns.place(|at| self.hosts_card(ui, device, at));
         }
         columns.place(|at| sensitivity::device_card(ui, device, at));
-        y = columns.bottom();
-        y
+        columns.bottom()
+    }
+
+    /// The switch between the base layer and G-Shift, and the key that activates G-Shift.
+    fn gshift_card(&mut self, ui: &mut Ui, device: &DeviceSnapshot, (x, y, w): At) -> f32 {
+        let on = self.layer == KeycontrolLayer::GShift;
+        if on {
+            for (space, alpha) in [(6.0, 26), (3.0, 60)] {
+                let area = RectF::xywh(x, y, w, GSHIFT_CARD_H).inset(-space, -space);
+                ui.cv
+                    .fill_rounded_rect(area, 14.0 + space, COLOR_WARNING.with_alpha(alpha));
+            }
+        }
+        let mut card = ui.card(Id("gshift", 0), x, y, w, "");
+        let row = card.row(GSHIFT_CARD_H - 32.0);
+        let (_, cy) = row.center();
+        let text = RectF::xywh(row.left, cy - 21.0, 330.0, 22.0);
+        ui.text(text, "G-Shift Mode", F::Heading, COLOR_TEXT_PRIMARY, Left);
+        let sub = RectF::xywh(row.left, cy + 1.0, 360.0, 20.0);
+        let current = self.saved(&device.id).gshift_trigger_key;
+        let hint = match (on, current) {
+            (true, None) => "Choose a key that activates it, or give a button the action.",
+            (true, Some(_)) => "Shows what keys do while the G-Shift key is held.",
+            (false, _) => "Gives every key a second action.",
+        };
+        ui.text(sub, hint, F::Small, COLOR_TEXT_TERTIARY, Left);
+        ui.switch(row.right, cy, on);
+        if ui.clicked(RectF::new(row.right - 52.0, row.top, row.right, row.bottom)) {
+            self.layer = if on {
+                KeycontrolLayer::Base
+            } else {
+                KeycontrolLayer::GShift
+            };
+        }
+
+        let index = GSHIFT_KEYS.iter().position(|(_, key)| *key == current);
+        // A settings file may name any other key.
+        let other = current.map(|key| key_title(key, KeycontrolLayer::Base));
+        let label = index.map(|i| GSHIFT_KEYS[i].0).or(other.as_deref());
+        let menu = RectF::xywh(row.right - 212.0, cy - 14.0, 150.0, 28.0);
+        let title = RectF::new(menu.left - 100.0, menu.top, menu.left - 10.0, menu.bottom);
+        ui.text(title, "G-Shift key", F::Small, COLOR_TEXT_SECONDARY, Right);
+        let names = || GSHIFT_KEYS.iter().map(|(name, _)| (*name).to_owned()).collect();
+        let id = Id("gshift-key", 0);
+        if let Some(i) = ui.select(id, menu, label.unwrap_or_default(), index, names) {
+            let key = GSHIFT_KEYS[i].1;
+            self.edit_device(&device.id, move |d| d.gshift_trigger_key = key);
+        }
+        ui.end_card(card)
+    }
+
+    fn layer_row(&mut self, ui: &mut Ui, card: &mut Card) {
+        let layers = KeycontrolLayer::all();
+        let options: Vec<_> = layers.iter().map(|l| (l.label(), *l == self.layer)).collect();
+        let row = card.row(34.0);
+        if let Some(i) = ui.segmented(row, &options) {
+            self.layer = layers[i];
+        }
+        card.y += 8.0;
+        ui.note(card, layer_hint(self.layer));
     }
 
     fn keys_card(
@@ -284,14 +397,7 @@ impl Studio {
         (x, y, w): At,
     ) -> f32 {
         let mut card = ui.card(Id("keys", 0), x, y, w, "");
-        let layers = KeycontrolLayer::all();
-        let options: Vec<_> = layers.iter().map(|l| (l.label(), *l == self.layer)).collect();
-        let row = card.row(34.0);
-        if let Some(i) = ui.segmented(row, &options) {
-            self.layer = layers[i];
-        }
-        card.y += 8.0;
-        ui.note(&mut card, layer_hint(self.layer));
+        self.layer_row(ui, &mut card);
 
         let off = device.disabled_keys.as_ref();
         let off = off.map_or(&[][..], |state| state.disabled.as_slice());
@@ -318,11 +424,7 @@ impl Studio {
                     _ => KEY,
                 },
                 text: COLOR_TEXT_PRIMARY,
-                badge: match origin {
-                    Origin::Here => Some(COLOR_ACCENT_TEXT),
-                    Origin::Elsewhere => Some(COLOR_TEXT_TERTIARY),
-                    Origin::Unchanged => None,
-                },
+                badges: layer_badges(&binding, config),
                 edge: off.contains(&key.usage).then_some(COLOR_ERROR),
             }
         });
@@ -338,10 +440,11 @@ impl Studio {
                 let width = ui.text_width(text, F::Small);
                 let area = RectF::xywh(x + 14.0, row.top, width + 6.0, row.height());
                 ui.text(area, text, F::Small, COLOR_TEXT_TERTIARY, Left);
-                x += width + 36.0;
+                x += width + 32.0;
             };
-            entry(COLOR_ACCENT_TEXT, "Set here");
-            entry(COLOR_TEXT_TERTIARY, "Inherited");
+            for (color, text, _) in BADGES {
+                entry(color, text);
+            }
             if !off.is_empty() {
                 entry(COLOR_ERROR, "Off in Game Mode");
             }
@@ -370,6 +473,176 @@ impl Studio {
             if let Some(i) = ui.pills(&mut card, &options) {
                 self.control = Some(others[i].trigger);
                 self.key = None;
+            }
+        }
+        ui.end_card(card)
+    }
+
+    // --- Function keys ---------------------------------------------------------------------
+
+    fn function_card(
+        &mut self,
+        ui: &mut Ui,
+        config: &AppConfig,
+        device: &DeviceSnapshot,
+        (x, y, w): At,
+    ) -> f32 {
+        const COLUMNS: usize = 4;
+        const SPACE: f32 = 8.0;
+        let mut card = ui.card(Id("functions", 0), x, y, w, "Function keys");
+        let features = device.keyboard_features.as_ref();
+        if let Some(inverted) = features.and_then(|f| f.fn_inverted) {
+            self.fn_row(ui, &mut card, device, inverted);
+        }
+        self.layer_row(ui, &mut card);
+        let cell_w = (card.w - SPACE * (COLUMNS - 1) as f32) / COLUMNS as f32;
+        for line in 0..12 / COLUMNS {
+            let row = card.row(56.0);
+            for column in 0..COLUMNS {
+                let binding = self.key_binding(device, F1 + (line * COLUMNS + column) as u8);
+                let (action, origin) = binding.effective(config);
+                let left = row.left + column as f32 * (cell_w + SPACE);
+                let cell = RectF::xywh(left, row.top, cell_w, 48.0);
+                let own = origin == Origin::Here;
+                let reset = RectF::xywh(cell.right - 28.0, cell.top + 4.0, 24.0, 24.0);
+                if own && ui.icon_button(reset, icon::CLOSE, Style::Quiet) {
+                    let binding = binding.clone();
+                    self.edit(move |config| binding.store(config, None));
+                }
+                // The part with the button for resetting is not part of the cell.
+                let press = RectF {
+                    right: if own { reset.left } else { cell.right },
+                    ..cell
+                };
+                let title = key_title(binding.usage, self.layer);
+                if ui.clicked(press) {
+                    let target = Target::Key(binding.clone());
+                    self.picker = Some(Picker::new(target, &title, &action));
+                    self.scroll = 0.0;
+                }
+                let fill = match (ui.hovered(press), own) {
+                    (true, _) => COLOR_SURFACE_HOVER,
+                    (false, true) => KEY_ASSIGNED,
+                    (false, false) => COLOR_SURFACE_RAISED,
+                };
+                ui.cv.fill_rounded_rect(cell, 10.0, fill);
+                ui.cv.stroke_rounded_rect(cell, 10.0, 1.0, COLOR_BORDER);
+                if own {
+                    ui.icon(reset, icon::CLOSE, COLOR_TEXT_TERTIARY);
+                }
+                let text = cell.inset(11.0, 0.0);
+                let name = RectF::xywh(text.left, cell.top + 4.0, text.width() - 20.0, 20.0);
+                ui.text(name, &title, F::Small, COLOR_TEXT_TERTIARY, Left);
+                let label = RectF::xywh(text.left, cell.top + 23.0, text.width(), 20.0);
+                let action = short_title(config, &action);
+                ui.text(label, &action, F::Small, COLOR_TEXT_PRIMARY, Left);
+            }
+        }
+        ui.end_card(card)
+    }
+
+    fn fn_row(&mut self, ui: &mut Ui, card: &mut Card, device: &DeviceSnapshot, inverted: bool) {
+        let sub = "F1 to F12 work without holding Fn.";
+        if ui.toggle(card, "Standard function keys", sub, inverted) {
+            let command = HardwareCommand::SetFnInversion {
+                device_id: device.id.clone(),
+                inverted: !inverted,
+            };
+            self.save(&device.id, command);
+        }
+    }
+
+    // --- Macros ------------------------------------------------------------------------------
+
+    fn macros_card(
+        &mut self,
+        ui: &mut Ui,
+        config: &AppConfig,
+        device: &DeviceSnapshot,
+        (x, y, w): At,
+    ) -> f32 {
+        let mut card = ui.card(Id("macros", 0), x, y, w, "Macros");
+        let all = &config.smart_actions;
+        let wanted = self.macro_id.as_deref();
+        let current = all.iter().position(|a| Some(a.id.as_str()) == wanted);
+        let current = current.or((!all.is_empty()).then_some(0));
+        let row = card.row(38.0);
+        let menu = RectF::xywh(row.left, row.top, 260.0, 30.0);
+        if let Some(i) = current {
+            let names = || all.iter().map(|a| a.name.clone()).collect();
+            if let Some(i) = ui.select(Id("macro", 0), menu, &all[i].name, Some(i), names) {
+                self.macro_id = Some(all[i].id.clone());
+            }
+            let edit = RectF::xywh(menu.right + 8.0, menu.top, 110.0, 30.0);
+            if ui.button(edit, "Edit steps", Style::Normal) {
+                self.open(Page::Smart);
+                self.smart_id = Some(all[i].id.clone());
+                self.smart_release = false;
+            }
+        }
+        let record = RectF::xywh(row.right - 150.0, menu.top, 150.0, 30.0);
+        if ui.button(record, "Record a new one", Style::Primary) {
+            let id = self.new_smart_action("Macro");
+            self.open(Page::Smart);
+            self.start_recording(&id, false);
+            self.macro_id = Some(id);
+        }
+        let Some(chosen) = current.map(|i| &all[i]) else {
+            ui.note(&mut card, "Record your first macro, then assign it here with one click.");
+            return ui.end_card(card);
+        };
+        self.layer_row(ui, &mut card);
+        let text = format!("Click a key to assign \"{}\" to it. Click it again to undo.", chosen.name);
+        ui.note(&mut card, &text);
+
+        let wanted = RemapAction::SmartAction {
+            id: chosen.id.clone(),
+        };
+        let mut binding = self.key_binding(device, 0);
+        let mut pressed = None;
+        let (shape, at) = (keyboard_shape(device), (card.x, card.y, card.w));
+        let case = draw_keyboard(ui, shape, at, |ui, key, rect| {
+            binding.usage = key.usage;
+            let (action, origin) = binding.effective(config);
+            let own = origin == Origin::Here;
+            if ui.clicked(rect) {
+                pressed = Some((binding.clone(), own && action == wanted));
+            }
+            let is_macro = matches!(action, RemapAction::SmartAction { .. });
+            KeyFace {
+                fill: match (own, ui.hovered(rect)) {
+                    (true, _) if action == wanted => COLOR_ACCENT,
+                    (_, true) => KEY_HOVER,
+                    (true, _) if is_macro => KEY_ASSIGNED,
+                    _ => KEY,
+                },
+                badges: layer_badges(&binding, config),
+                ..KeyFace::plain(KEY, COLOR_TEXT_PRIMARY)
+            }
+        });
+        card.y = case.bottom + 12.0;
+        if let Some((binding, assigned)) = pressed {
+            let action = (!assigned).then(|| wanted.clone());
+            self.edit(move |config| binding.store(config, action));
+        }
+
+        // Every key that runs a macro, on whichever layer.
+        let mut binding = self.key_binding(device, 0);
+        for layer in KeycontrolLayer::all() {
+            binding.layer = *layer;
+            for key in keys::layout(shape) {
+                binding.usage = key.usage;
+                let (action, origin) = binding.effective(config);
+                if origin != Origin::Here || !matches!(action, RemapAction::SmartAction { .. }) {
+                    continue;
+                }
+                let title = key_title(key.usage, *layer);
+                let label = action_label(config, &action);
+                let control = ui.label(&mut card, &title, &label, 90.0);
+                if ui.button(control, "Remove", Style::Normal) {
+                    let binding = binding.clone();
+                    self.edit(move |config| binding.store(config, None));
+                }
             }
         }
         ui.end_card(card)
@@ -417,86 +690,6 @@ impl Studio {
         ui.end_card(card)
     }
 
-    // --- Game Mode -----------------------------------------------------------------------
-
-    fn game_keys_card(
-        &mut self,
-        ui: &mut Ui,
-        device: &DeviceSnapshot,
-        state: &DisabledKeysState,
-        (x, y, w): At,
-    ) -> f32 {
-        let mut card = ui.card(Id("game-keys", 0), x, y, w, "");
-        let text = format!(
-            "Click the keys that should do nothing while Game Mode is on. {} of {} chosen.",
-            state.disabled.len(),
-            state.max_keys
-        );
-        ui.note(&mut card, &text);
-        let accepted = |usage: &u8| state.selectable.as_ref().is_none_or(|s| s.contains(usage));
-        let mut chosen = None;
-        let shape = keyboard_shape(device);
-        let case = draw_keyboard(ui, shape, (card.x, card.y, card.w), |ui, key, rect| {
-            let is_off = state.disabled.contains(&key.usage);
-            if !is_off && !accepted(&key.usage) {
-                return KeyFace::plain(KEY_DIM, COLOR_TEXT_TERTIARY);
-            }
-            if ui.clicked(rect) {
-                chosen = Some(key.usage);
-            }
-            let fill = match (is_off, ui.hovered(rect)) {
-                (true, _) => KEY_OFF,
-                (false, true) => KEY_HOVER,
-                (false, false) => KEY,
-            };
-            KeyFace {
-                edge: is_off.then_some(COLOR_ERROR),
-                ..KeyFace::plain(fill, COLOR_TEXT_PRIMARY)
-            }
-        });
-        card.y = case.bottom + 12.0;
-
-        let mut others = state.selectable.clone().unwrap_or_default();
-        others.extend(&state.disabled);
-        others.sort_unstable();
-        others.dedup();
-        others.retain(|usage| !keys::layout(shape).any(|key| key.usage == *usage));
-        if !others.is_empty() {
-            ui.note(&mut card, "Keys without a place on the drawing");
-            let title = |usage: &u8| key_title(*usage, KeycontrolLayer::Base);
-            let names: Vec<_> = others.iter().map(title).collect();
-            let options: Vec<_> = names
-                .iter()
-                .zip(&others)
-                .map(|(name, usage)| (name.as_str(), state.disabled.contains(usage)))
-                .collect();
-            if let Some(i) = ui.pills(&mut card, &options) {
-                chosen = Some(others[i]);
-            }
-        }
-        if let Some(usage) = chosen {
-            self.toggle_game_key(device, state, usage);
-        }
-        ui.end_card(card)
-    }
-
-    fn toggle_game_key(&mut self, device: &DeviceSnapshot, state: &DisabledKeysState, usage: u8) {
-        let mut disabled = state.disabled.clone();
-        if disabled.contains(&usage) {
-            disabled.retain(|key| *key != usage);
-        } else if disabled.len() < usize::from(state.max_keys) {
-            disabled.push(usage);
-        } else {
-            let text = format!("This keyboard can turn off {} keys at most", state.max_keys);
-            return self.notice(text);
-        }
-        let command = HardwareCommand::SetGameModeDisabledKeys {
-            device_id: device.id.clone(),
-            keys: disabled,
-        };
-        self.save(&device.id, command);
-    }
-
     pub(super) fn keyboard_card(
         &mut self,
         ui: &mut Ui,
@@ -506,14 +699,7 @@ impl Studio {
         let mut card = ui.card(Id("keyboard", 0), x, y, w, "Keyboard");
         let features = device.keyboard_features.clone().unwrap_or_default();
         if let Some(inverted) = features.fn_inverted {
-            let sub = "F1 to F12 work without holding Fn.";
-            if ui.toggle(&mut card, "Standard function keys", sub, inverted) {
-                let command = HardwareCommand::SetFnInversion {
-                    device_id: device.id.clone(),
-                    inverted: !inverted,
-                };
-                self.save(&device.id, command);
-            }
+            self.fn_row(ui, &mut card, device, inverted);
         }
         if let Some(enabled) = features.game_mode_enabled {
             let sub = "Turns off keys that could interrupt a game.";
@@ -533,8 +719,8 @@ impl Studio {
 pub(super) struct KeyFace {
     pub fill: Rgba,
     pub text: Rgba,
-    /// Dot in the upper right corner.
-    pub badge: Option<Rgba>,
+    /// Dots in the upper right corner.
+    pub badges: [Option<Rgba>; 4],
     pub edge: Option<Rgba>,
 }
 
@@ -543,7 +729,7 @@ impl KeyFace {
         Self {
             fill,
             text,
-            badge: None,
+            badges: [None; 4],
             edge: None,
         }
     }
@@ -570,9 +756,9 @@ pub(super) fn draw_keyboard(
             ui.cv.stroke_rounded_rect(rect, 4.0, 1.4, color);
         }
         ui.text(rect, keys::cap(key.name), F::Mono, look.text, Center);
-        if let Some(color) = look.badge {
-            ui.cv
-                .fill_circle(rect.right - 5.5, rect.top + 5.5, 2.5, color);
+        for (i, color) in look.badges.into_iter().flatten().enumerate() {
+            let x = rect.right - 5.5 - i as f32 * 6.5;
+            ui.cv.fill_circle(x, rect.top + 5.5, 2.5, color);
         }
     }
     case
@@ -583,8 +769,6 @@ mod tests {
     use super::*;
     use crate::remap::RemapEngine;
     use crate::types::ReprogControlInfo;
-
-    const F1: u8 = 0x3A;
 
     fn copy() -> RemapAction {
         RemapAction::System {

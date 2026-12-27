@@ -4,11 +4,11 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateRectRgn, DeleteDC,
-    DeleteObject, DrawTextW, GdiFlush, GetTextExtentPoint32W, SelectClipRgn, SelectObject,
-    SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BITMAPINFO,
+    DeleteObject, DrawTextW, GdiFlush, GetDC, GetTextExtentPoint32W, ReleaseDC, SelectClipRgn,
+    SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CLEARTYPE_QUALITY,
     CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER,
-    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
+    DT_EDITCONTROL, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
     FF_DONTCARE, HBITMAP, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
@@ -199,6 +199,18 @@ impl SoftwareCanvas {
         }
         if let Some(fresh) = Self::new(w, h, scale) {
             *self = fresh;
+        }
+    }
+
+    /// Fills the canvas with what the screen shows from a point of the desktop on.
+    pub fn copy_screen(&mut self, left: i32, top: i32) -> bool {
+        self.text_pending = true;
+        let (w, h) = (self.width_px, self.height_px);
+        unsafe {
+            let screen = GetDC(None);
+            let copied = BitBlt(self.mem_dc, 0, 0, w, h, screen, left, top, SRCCOPY);
+            ReleaseDC(None, screen);
+            copied.is_ok()
         }
     }
 
@@ -674,7 +686,8 @@ impl SoftwareCanvas {
         }
         let mut wide: Vec<u16> = text.encode_utf16().collect();
         let mut rc = self.to_px(rect);
-        let flags = DT_LEFT | DT_WORDBREAK | DT_NOPREFIX;
+        // The style of an edit control also breaks words that are wider than a line.
+        let flags = DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL;
         unsafe {
             let prev = SelectObject(self.mem_dc, font.0);
             let _ = SetTextColor(self.mem_dc, COLORREF(color.to_colorref_u32()));

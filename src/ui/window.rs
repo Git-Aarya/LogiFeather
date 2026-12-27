@@ -231,7 +231,7 @@ impl Drop for ControlDeckWindow {
 }
 
 /// Dark title area, rounded corners and a border in the color of the cards.
-unsafe fn set_frame(hwnd: HWND) {
+pub(super) unsafe fn set_frame(hwnd: HWND) {
     let dark: BOOL = true.into();
     let _ = DwmSetWindowAttribute(
         hwnd,
@@ -349,12 +349,13 @@ impl Deck {
         // Centers one line of text in the field.
         let cy = request.rect.center().1;
         let px = |v: f32| (v * scale).round() as i32;
+        let secret = if request.secret { ES_PASSWORD } else { 0 };
         unsafe {
             let Ok(edit) = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 w!("EDIT"),
                 &HSTRING::from(request.text.as_str()),
-                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE((ES_AUTOHSCROLL | secret) as u32),
                 px(request.rect.left),
                 px(cy - 9.0),
                 px(request.rect.width()),

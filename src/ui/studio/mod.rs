@@ -2,6 +2,7 @@
 //! recorder, so every screen can be drawn in tests.
 
 mod assignments;
+mod assistant;
 mod editor;
 mod game_mode;
 mod haptics;
@@ -30,7 +31,7 @@ use super::widgets::{icon, Card, Id, Style, Ui, F, GAP};
 use crate::config::{AppConfig, SavedDeviceSettings};
 use crate::remap::{key_name, MacroRecorder};
 use crate::types::{
-    ActionsRingSlice, DeviceControlAction, DeviceSnapshot, HardwareCommand, KeyMod,
+    ActionsRingSlice, AiProvider, DeviceControlAction, DeviceSnapshot, HardwareCommand, KeyMod,
     KeycontrolLayer, LogicalTrigger, MediaAction, OnboardSlotProfile, PerKeyColors, ReceiverInfo,
     RemapAction, RingDialKind, SysAction,
 };
@@ -87,6 +88,9 @@ pub enum DeckEvent {
     ImportConfig(PathBuf),
     ExportConfig(PathBuf),
     Notice(String),
+    SaveAiApiKey(String),
+    ClearAiApiKey,
+    DetectLocalAiModels(AiProvider),
     Refresh,
     Quit,
 }
@@ -140,6 +144,7 @@ pub struct DeckData {
     pub foreground_exe: Option<String>,
     pub active_profile: Option<String>,
     pub banner: Option<String>,
+    pub local_ai_models: Rc<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -248,6 +253,10 @@ pub struct Studio {
     macro_id: Option<String>,
     /// Name for a preset or animation that is about to be saved.
     new_name: String,
+    /// API key that was typed but not saved yet.
+    ai_key: String,
+    /// The local server that was asked for its models.
+    models_of: Option<AiProvider>,
 
     /// Onboard slots with edits that are not written yet, by device and slot.
     drafts: BTreeMap<(String, u8), OnboardSlotProfile>,
@@ -302,6 +311,8 @@ impl Studio {
             key_tab: keycontrol::Tab::Keys,
             macro_id: None,
             new_name: String::new(),
+            ai_key: String::new(),
+            models_of: None,
             drafts: BTreeMap::new(),
             onboard_slot: None,
             memory_requested: BTreeSet::new(),
@@ -472,6 +483,7 @@ impl Studio {
         self.picker = None;
         self.capture = None;
         self.new_name.clear();
+        self.ai_key.clear();
         self.scroll = 0.0;
         self.stop_recording();
     }

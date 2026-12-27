@@ -15,7 +15,7 @@ use super::keycontrol::KeyBinding;
 use super::*;
 use crate::remap::{gesture_preset_action, smart_action_presets};
 use crate::types::{
-    ClickCount, GesturePreset, MouseButtonKind, PluginAction, SmartAction, SystemControlAction,
+    AiPromptAction, ClickCount, GesturePreset, MouseButtonKind, PluginAction, SmartAction, SystemControlAction,
     WidgetAction, WindowsSettingPage,
 };
 use crate::ui::plugins_catalog::universal_categories;
@@ -220,6 +220,10 @@ fn needs_setup(action: &RemapAction) -> bool {
     match action {
         MouseClick { .. } | MouseScrollAction { .. } | PasteUnicode { .. } => false,
         Widget { .. } | SystemControl { .. } | Device { .. } => false,
+        AiAction { action } => {
+            matches!(action, AiPromptAction::TranslateClipboard { .. })
+                || assistant::missing(action).is_some()
+        }
         action => has_editor(action),
     }
 }
@@ -296,6 +300,8 @@ fn extra_words(action: &RemapAction) -> &'static str {
         GShiftHold => "second layer gshift",
         OpenActionsRing => "radial menu overlay",
         RingDial { .. } => "dial scroll",
+        AiAction { .. } => "assistant prompt chat selection screenshot chatgpt claude gemini grok \
+                            perplexity ollama lm studio",
         SystemControl { action } => match action {
             SystemControlAction::Shutdown => "power off turn off",
             SystemControlAction::Restart => "reboot",
@@ -429,7 +435,8 @@ fn all_entries(config: &AppConfig) -> Vec<Entry> {
                 &item.keywords,
                 extra_words(&item.action),
             ]),
-            setup: needs_setup(&item.action),
+            // Its prompt is only an example.
+            setup: needs_setup(&item.action) || item.id == "ai.custom",
             id: item.id,
             category: item.category,
             label: item.label,

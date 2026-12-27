@@ -134,10 +134,7 @@ pub(super) fn has_editor(action: &RemapAction) -> bool {
             action,
             SystemControlAction::BrightnessSet(_) | SystemControlAction::VolumeSet(_)
         ),
-        AiAction { action } => matches!(
-            action,
-            AiPromptAction::TranslateClipboard { .. } | AiPromptAction::CustomPrompt { .. }
-        ),
+        AiAction { action } => *action != AiPromptAction::OpenAssistant,
         _ => false,
     }
 }
@@ -202,15 +199,7 @@ fn missing(action: &RemapAction) -> Option<&'static str> {
         WindowsSetting { page } if empty(&page.uri().replacen("ms-settings:", "", 1)) => {
             Some("Enter the address of the page first.")
         }
-        AiAction { action } => match action {
-            AiPromptAction::TranslateClipboard { language } if empty(language) => {
-                Some("Enter a language first.")
-            }
-            AiPromptAction::CustomPrompt { prompt } if empty(prompt) => {
-                Some("Enter a prompt first.")
-            }
-            _ => None,
-        },
+        AiAction { action } => assistant::missing(action),
         _ => None,
     }
 }
@@ -538,23 +527,14 @@ impl Studio {
                 _ => {}
             },
             AiAction { action } => {
-                match action {
-                    AiPromptAction::TranslateClipboard { language } => {
-                        text_row(ui, card, 0, "Language", language, "English");
-                        let options = LANGUAGES.map(|name| (name, name == language.as_str()));
-                        if let Some(i) = ui.pills(card, &options) {
-                            *language = LANGUAGES[i].to_owned();
-                        }
+                if let AiPromptAction::TranslateClipboard { language } = action {
+                    text_row(ui, card, 0, "Language", language, "English");
+                    let options = LANGUAGES.map(|name| (name, name == language.as_str()));
+                    if let Some(i) = ui.pills(card, &options) {
+                        *language = LANGUAGES[i].to_owned();
                     }
-                    AiPromptAction::CustomPrompt { prompt } => {
-                        let hint = "Turn this into a list";
-                        text_row(ui, card, 0, "Prompt", prompt, hint);
-                    }
-                    _ => {}
                 }
-                let text = "Works on the text on the clipboard. The service that answers is chosen \
-                            in the settings.";
-                ui.note(card, text);
+                self.ask_fields(ui, card, action);
             }
             MultiAction {
                 name,

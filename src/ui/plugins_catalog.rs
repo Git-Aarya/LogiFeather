@@ -1,10 +1,10 @@
 //! Universal searchable action catalog, built-in app plugins, and curated Actions Ring presets.
 
 use crate::types::{
-    ActionsRingSlice, AiPromptAction, ClickCount, ClipboardAction, DateTimeAction,
-    DeviceControlAction, HapticWaveform, HttpMethod, MediaAction, MouseButtonKind, MouseMoveMode,
-    MultiToggleState, PluginAction, RemapAction, RingDialKind, SysAction, SystemControlAction,
-    WidgetAction, WindowsSettingPage,
+    ActionsRingSlice, AiPromptAction, AiProvider, AiScreenshotMode, ClickCount, ClipboardAction,
+    DateTimeAction, DeviceControlAction, HapticWaveform, HttpMethod, MediaAction, MouseButtonKind,
+    MouseMoveMode, MultiToggleState, PluginAction, RemapAction, RingDialKind, SysAction,
+    SystemControlAction, WidgetAction, WindowsSettingPage,
 };
 
 #[derive(Debug, Clone)]
@@ -1402,12 +1402,174 @@ pub fn universal_categories() -> Vec<(&'static str, Vec<UniversalCatalogItem>)> 
             "ai.custom",
             "AI Tools",
             "AI: Custom Prompt",
-            "Your prompt",
-            "ai custom prompt template clipboard endpoint",
+            "Prompt + Selection",
+            "ai custom prompt template selection clipboard chatgpt claude gemini grok ollama",
             "lightning",
             RemapAction::AiAction {
-                action: AiPromptAction::CustomPrompt {
+                action: AiPromptAction::AskWithOptions {
+                    title: "AI: Custom Prompt".to_owned(),
                     prompt: "Turn this into concise bullet points:".to_owned(),
+                    provider: None,
+                    mode: None,
+                    screenshot: AiScreenshotMode::None,
+                    include_selection: true,
+                    auto_submit: false,
+                },
+            },
+        ),
+        item_accent(
+            "ai.snip_region",
+            "AI Tools",
+            "AI: Ask About Area",
+            "Select Region Snip",
+            "ai screenshot snip region area image vision capture explain chatgpt claude gemini grok",
+            "snip",
+            RemapAction::AiAction {
+                action: AiPromptAction::ScreenshotAsk {
+                    prompt: "Explain what is shown in this screenshot and help with any issue:"
+                        .to_owned(),
+                    screenshot: AiScreenshotMode::SelectRegion,
+                },
+            },
+            [0x8B, 0x5C, 0xF6],
+        ),
+        item_accent(
+            "ai.snip_window",
+            "AI Tools",
+            "AI: Ask About Window",
+            "Pick a Window",
+            "ai screenshot window picker capture vision explain",
+            "windows",
+            RemapAction::AiAction {
+                action: AiPromptAction::ScreenshotAsk {
+                    prompt: "Look at this window and explain or summarize what is on screen:"
+                        .to_owned(),
+                    screenshot: AiScreenshotMode::SelectWindow,
+                },
+            },
+            [0x8B, 0x5C, 0xF6],
+        ),
+        item(
+            "ai.active_window",
+            "AI Tools",
+            "AI: Active Window",
+            "Instant Capture",
+            "ai screenshot active window current app capture vision",
+            "windows",
+            RemapAction::AiAction {
+                action: AiPromptAction::ScreenshotAsk {
+                    prompt: "Analyze this active window screenshot:".to_owned(),
+                    screenshot: AiScreenshotMode::ActiveWindow,
+                },
+            },
+        ),
+        item(
+            "ai.ocr_region",
+            "AI Tools",
+            "AI: Extract Text (OCR)",
+            "Select Area",
+            "ai ocr extract text screenshot region image copy",
+            "text",
+            RemapAction::AiAction {
+                action: AiPromptAction::ScreenshotAsk {
+                    prompt: "Extract and transcribe all visible text from this screenshot verbatim:"
+                        .to_owned(),
+                    screenshot: AiScreenshotMode::SelectRegion,
+                },
+            },
+        ),
+        item(
+            "ai.ask_chatgpt",
+            "AI Tools",
+            "Ask ChatGPT",
+            "Selection -> Web/API",
+            "chatgpt openai ask selection prompt",
+            "globe",
+            RemapAction::AiAction {
+                action: AiPromptAction::AskWithOptions {
+                    title: "Ask ChatGPT".to_owned(),
+                    prompt: "Explain and help me with this:".to_owned(),
+                    provider: Some(AiProvider::ChatGpt),
+                    mode: None,
+                    screenshot: AiScreenshotMode::None,
+                    include_selection: true,
+                    auto_submit: false,
+                },
+            },
+        ),
+        item(
+            "ai.ask_claude",
+            "AI Tools",
+            "Ask Claude",
+            "Selection -> Web/API",
+            "claude anthropic ask selection prompt",
+            "globe",
+            RemapAction::AiAction {
+                action: AiPromptAction::AskWithOptions {
+                    title: "Ask Claude".to_owned(),
+                    prompt: "Explain and help me with this:".to_owned(),
+                    provider: Some(AiProvider::Claude),
+                    mode: None,
+                    screenshot: AiScreenshotMode::None,
+                    include_selection: true,
+                    auto_submit: false,
+                },
+            },
+        ),
+        item(
+            "ai.ask_gemini",
+            "AI Tools",
+            "Ask Gemini",
+            "Selection -> Web/API",
+            "gemini google ask selection prompt",
+            "globe",
+            RemapAction::AiAction {
+                action: AiPromptAction::AskWithOptions {
+                    title: "Ask Gemini".to_owned(),
+                    prompt: "Explain and help me with this:".to_owned(),
+                    provider: Some(AiProvider::Gemini),
+                    mode: None,
+                    screenshot: AiScreenshotMode::None,
+                    include_selection: true,
+                    auto_submit: false,
+                },
+            },
+        ),
+        item(
+            "ai.ask_grok",
+            "AI Tools",
+            "Ask Grok",
+            "Selection -> Web/API",
+            "grok xai ask selection prompt",
+            "globe",
+            RemapAction::AiAction {
+                action: AiPromptAction::AskWithOptions {
+                    title: "Ask Grok".to_owned(),
+                    prompt: "Explain and help me with this:".to_owned(),
+                    provider: Some(AiProvider::Grok),
+                    mode: None,
+                    screenshot: AiScreenshotMode::None,
+                    include_selection: true,
+                    auto_submit: false,
+                },
+            },
+        ),
+        item(
+            "ai.ask_local",
+            "AI Tools",
+            "Ask Local Model",
+            "Ollama / Offline",
+            "ollama local llm offline private model ask selection",
+            "lightning",
+            RemapAction::AiAction {
+                action: AiPromptAction::AskWithOptions {
+                    title: "Ask Local Model".to_owned(),
+                    prompt: "Summarize or answer this concisely:".to_owned(),
+                    provider: Some(AiProvider::Ollama),
+                    mode: Some(crate::types::AiExecutionMode::DirectApi),
+                    screenshot: AiScreenshotMode::None,
+                    include_selection: true,
+                    auto_submit: false,
                 },
             },
         ),

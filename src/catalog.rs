@@ -360,6 +360,7 @@ pub fn silhouette(
 ) -> crate::types::DeviceSilhouette {
     use crate::types::{ControlHotspot, DeviceSilhouette, SilhouetteKind::*};
     let n = name.to_ascii_lowercase();
+    let mx = n.contains("master");
     let shape = match kind {
         DeviceKind::Trackball => Trackball,
         DeviceKind::Mouse if n.contains("305") || n.contains("304") => CompactMouse,
@@ -372,6 +373,7 @@ pub fn silhouette(
         {
             GamingMouse
         }
+        DeviceKind::Mouse if mx && n.contains("master 4") => MxMaster4,
         DeviceKind::Mouse => ErgoMouse,
         DeviceKind::Keyboard
             if n.contains("mini") || n.contains("pro x 60") || n.contains("60%") =>
@@ -397,17 +399,22 @@ pub fn silhouette(
         }
     };
     if matches!(kind, DeviceKind::Mouse | DeviceKind::Trackball) {
-        let mx = n.contains("master");
         add(0x52, if mx { 0.60 } else { 0.5 }, 0.21);
-        add(0x53, 0.14, 0.55);
-        add(0x56, 0.16, 0.41);
-        if mx {
-            add(0xc4, 0.60, 0.36);
-            add(0xc3, 0.11, 0.75);
-        }
         if mx && n.contains("master 4") {
-            add(0x1a0, 0.23, 0.67);
-            add(0xd7, 0.10, 0.30);
+            // MX Master 4 physical left-side order (front to back):
+            // Gesture button (in front of Forward) -> Forward -> Back -> Haptic Sense Panel.
+            add(0xc4, 0.60, 0.365);
+            add(0xc3, 0.175, 0.28);
+            add(0x56, 0.155, 0.41);
+            add(0x53, 0.145, 0.54);
+            add(0x1a0, 0.17, 0.70);
+        } else {
+            add(0x56, 0.16, 0.41);
+            add(0x53, 0.14, 0.55);
+            if mx {
+                add(0xc4, 0.60, 0.36);
+                add(0xc3, 0.11, 0.75);
+            }
         }
         if shape == CompactMouse || n.contains("502") {
             add(0xfd, 0.5, 0.37);
@@ -430,13 +437,18 @@ pub fn silhouette(
         }
     }
     if n.contains("master") {
+        let (tx, y_left, y_right) = if n.contains("master 4") {
+            (0.305, 0.39, 0.47)
+        } else {
+            (0.29, 0.35, 0.45)
+        };
         for (trigger, y) in [
-            (LogicalTrigger::ThumbwheelLeft, 0.35),
-            (LogicalTrigger::ThumbwheelRight, 0.45),
+            (LogicalTrigger::ThumbwheelLeft, y_left),
+            (LogicalTrigger::ThumbwheelRight, y_right),
         ] {
             hotspots.push(ControlHotspot {
                 cid: 0,
-                x: 0.29,
+                x: tx,
                 y,
                 trigger,
                 label: trigger.label().into(),
@@ -444,12 +456,17 @@ pub fn silhouette(
         }
     }
     for c in controls {
-        if hotspots.iter().any(|h| h.cid == c.cid) {
+        // HID++ 0x1B04 flags1 bit 7 (0x80) marks virtual controls (such as 0x00D7 Virtual
+        // Gesture on MX Master 4), which are firmware targets rather than physical buttons.
+        if (c.flags & 0x0080) != 0 || (shape == MxMaster4 && c.cid == 0xd7) {
             continue;
         }
         let Some(trigger) = cid_to_logical_trigger(c.cid) else {
             continue;
         };
+        if hotspots.iter().any(|h| h.cid == c.cid || h.trigger == trigger) {
+            continue;
+        }
         let (x, y) = match c.cid {
             0xe0..=0xeb => (0.11 + 0.055 * (c.cid - 0xe0) as f32, 0.09),
             0xd0..=0xd6 => (0.69 + 0.045 * (c.cid - 0xd0) as f32, 0.18),
@@ -506,7 +523,7 @@ mod tests {
             (Keyboard, "G Pro Mechanical Keyboard", TklKeyboard),
             (Mouse, "MX Master 3", ErgoMouse),
             (Mouse, "MX Master 3S", ErgoMouse),
-            (Mouse, "MX Master 4", ErgoMouse),
+            (Mouse, "MX Master 4", MxMaster4),
             (Mouse, "G305", CompactMouse),
             (Mouse, "G502", GamingMouse),
             (Mouse, "Logitech G Pro Wireless", GamingMouse),
@@ -526,6 +543,60 @@ mod tests {
             assert!(!CATALOG[..i].iter().any(|p| p.pid == e.pid));
         }
         assert!(lookup_pid(0xffff).is_none());
+    }
+    #[test]
+    fn mx_master_4_gesture_is_in_front_of_forward_and_back() {
+        let virtual_d7 = crate::types::ReprogControlInfo {
+            cid: 0xd7,
+            tid: 0xb4,
+            name: "Thumb Action Button".into(),
+            flags: 0x03a0, // virtual (0x80) + divertable (0x20)
+            divertable: true,
+            persist_divertable: false,
+            raw_xy_capable: true,
+            diverted: false,
+        };
+        let alias_haptic = crate::types::ReprogControlInfo {
+            cid: 0x1af,
+            tid: 0x109,
+            name: "Haptic Sense Panel".into(),
+            flags: 0x0531,
+            divertable: true,
+            persist_divertable: false,
+            raw_xy_capable: true,
+            diverted: false,
+        };
+        let diagram = silhouette(
+            DeviceKind::Mouse,
+            "MX Master 4",
+            &[virtual_d7, alias_haptic],
+        );
+        let y_of = |t: LogicalTrigger| {
+            diagram
+                .hotspots
+                .iter()
+                .find(|h| h.trigger == t)
+                .map(|h| h.y)
+                .expect("missing MX Master 4 hotspot")
+        };
+        let gesture_y = y_of(LogicalTrigger::GestureButton);
+        let forward_y = y_of(LogicalTrigger::MouseForward);
+        let back_y = y_of(LogicalTrigger::MouseBack);
+        let haptic_y = y_of(LogicalTrigger::HapticPanel);
+        assert!(gesture_y < forward_y, "Gesture must be in front of Forward");
+        assert!(forward_y < back_y, "Forward must be in front of Back");
+        assert!(back_y < haptic_y, "Haptic Sense Panel sits on thumb rest below side buttons");
+        // Virtual 0x00D7 must not spawn a phantom physical button on MX Master 4, and
+        // alias HapticPanel CIDs must not duplicate the Haptic Sense Panel hotspot.
+        assert!(!diagram.hotspots.iter().any(|h| h.cid == 0xd7));
+        assert_eq!(
+            diagram
+                .hotspots
+                .iter()
+                .filter(|h| h.trigger == LogicalTrigger::HapticPanel)
+                .count(),
+            1
+        );
     }
     #[test]
     fn products_and_receivers() {

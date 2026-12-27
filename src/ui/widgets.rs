@@ -82,6 +82,8 @@ pub struct EditRequest {
     pub id: Id,
     pub rect: RectF,
     pub text: String,
+    /// Shows dots instead of the text.
+    pub secret: bool,
 }
 
 struct Menu {
@@ -442,11 +444,34 @@ impl Ui {
 
     /// Text box. Returns the new text once the user confirms or leaves it.
     pub fn field(&mut self, id: Id, rect: RectF, value: &str, hint: &str) -> Option<String> {
+        self.text_box(id, rect, value, hint, false)
+    }
+
+    /// [`Self::field`] for passwords and keys. Only dots are shown.
+    pub fn secret_field(
+        &mut self,
+        id: Id,
+        rect: RectF,
+        value: &str,
+        hint: &str,
+    ) -> Option<String> {
+        self.text_box(id, rect, value, hint, true)
+    }
+
+    fn text_box(
+        &mut self,
+        id: Id,
+        rect: RectF,
+        value: &str,
+        hint: &str,
+        secret: bool,
+    ) -> Option<String> {
         if self.clicked(rect) {
             self.edit = Some(EditRequest {
                 id,
                 rect: rect.inset(9.0, 5.0),
                 text: value.to_owned(),
+                secret,
             });
         }
         let focused = self.editing == Some(id);
@@ -458,10 +483,11 @@ impl Ui {
         self.cv.fill_rounded_rect(rect, 8.0, COLOR_BG);
         self.cv.stroke_rounded_rect(rect, 8.0, 1.0, border);
         if !focused {
-            let (text, color) = if value.is_empty() {
-                (hint, COLOR_TEXT_TERTIARY)
-            } else {
-                (value, COLOR_TEXT_PRIMARY)
+            let dots = "\u{2022}".repeat(value.chars().count().min(24));
+            let (text, color) = match (value.is_empty(), secret) {
+                (true, _) => (hint, COLOR_TEXT_TERTIARY),
+                (false, true) => (&*dots, COLOR_TEXT_PRIMARY),
+                (false, false) => (value, COLOR_TEXT_PRIMARY),
             };
             self.text(rect.inset(9.0, 0.0), text, F::Body, color, Left);
         }

@@ -404,6 +404,7 @@ fn data() -> DeckData {
         foreground_exe: Some("Code.exe".into()),
         active_profile: Some("Code Editors".into()),
         banner: None,
+        local_ai_models: Rc::new(Vec::new()),
     }
 }
 
@@ -959,6 +960,35 @@ fn edited_actions() -> Vec<(&'static str, RemapAction)> {
                 },
             },
         ),
+        (
+            "summarize",
+            AiAction {
+                action: AiPromptAction::SummarizeClipboard,
+            },
+        ),
+        (
+            "screenshot",
+            AiAction {
+                action: AiPromptAction::ScreenshotAsk {
+                    prompt: "What is this?".into(),
+                    screenshot: AiScreenshotMode::SelectRegion,
+                },
+            },
+        ),
+        (
+            "ask",
+            AiAction {
+                action: AiPromptAction::AskWithOptions {
+                    title: "Ask Claude".into(),
+                    prompt: "Help me with this:".into(),
+                    provider: Some(AiProvider::Claude),
+                    mode: Some(AiExecutionMode::WebAutoPaste),
+                    screenshot: AiScreenshotMode::ActiveWindow,
+                    include_selection: true,
+                    auto_submit: true,
+                },
+            },
+        ),
     ]
 }
 
@@ -1000,6 +1030,218 @@ fn editors_assign_complete_actions() {
             assert!(chosen.is_none() || chosen == Some(complete), "{name}: {chosen:?}");
             chosen.is_some()
         });
+    }
+}
+
+/// The settings page with changed AI settings, scrolled to where they are.
+fn ai_settings(change: impl Fn(&mut AiEndpointConfig)) -> Studio {
+    let mut data = data();
+    let config = Rc::make_mut(&mut data.config);
+    change(&mut config.general.ai_endpoint);
+    data.local_ai_models = Rc::new(vec!["llama3.2".into(), "qwen3:8b".into()]);
+    scrolled(&data, Page::Settings, "mouse:1", 420.0)
+}
+
+fn ai_of(studio: &Studio) -> AiEndpointConfig {
+    studio.data.config.general.ai_endpoint.clone()
+}
+
+/// Clicks on every area of the page until one of them leads to the wanted event.
+fn finds_event(start: impl Fn() -> Studio, clicks: usize, hit: impl Fn(&DeckEvent) -> bool) {
+    let mut ui = Ui::new(canvas(1.0));
+    settle(&mut start(), &mut ui);
+    let areas = ui.hot_areas();
+    let found = areas.into_iter().any(|area| {
+        let mut trial = start();
+        ui.close_menu();
+        settle(&mut trial, &mut ui);
+        for _ in 0..clicks {
+            trial.outbox.clear();
+            ui.mouse = area.center();
+            ui.input.click = Some(area.center());
+            ui.cv.begin(Default::default());
+            trial.frame(&mut ui);
+        }
+        trial.outbox.iter().any(&hit)
+    });
+    assert!(found, "one of the areas does it");
+}
+
+/// Enters a text in the field with this ID.
+fn enter(studio: &mut Studio, id: Id, text: &str) {
+    let mut ui = Ui::new(canvas(1.0));
+    settle(studio, &mut ui);
+    ui.input.typed = Some((id, text.into()));
+    settle(studio, &mut ui);
+}
+
+#[test]
+fn another_ai_tool_starts_without_the_old_key() {
+    let start = || {
+        ai_settings(|ai| {
+            ai.mode = AiExecutionMode::DirectApi;
+            ai.api_key_protected = "secret".into();
+            ai.model = "gpt-5".into();
+        })
+    };
+    // From the end of the menu.
+    for (row, provider) in [(1, AiProvider::CustomWeb), (4, AiProvider::Ollama), (7, AiProvider::Gemini)] {
+        choose_somewhere(start, row, |studio| {
+            let ai = ai_of(studio);
+            let is_clean = !ai.has_saved_key() && ai.model.is_empty();
+            assert!(ai.provider == AiProvider::ChatGpt || is_clean);
+            ai.provider == provider
+        });
+    }
+}
+
+#[test]
+fn ai_tools_are_asked_on_the_web_or_directly() {
+    let mut ui = Ui::new(canvas(1.0));
+    let start = || ai_settings(|_| {});
+    assert_eq!(ai_of(&start()).mode, AiExecutionMode::WebAutoPaste);
+    find_area(&mut ui, start, |s| ai_of(s).mode == AiExecutionMode::DirectApi);
+    find_area(&mut ui, start, |s| !ai_of(s).auto_paste_web);
+    find_area(&mut ui, start, |s| ai_of(s).auto_submit_web);
+    find_area(&mut ui, start, |s| !ai_of(s).auto_copy_selection);
+    choose_somewhere(start, 1, |s| {
+        ai_of(s).default_screenshot == AiScreenshotMode::SelectWindow
+    });
+    let direct = || ai_settings(|ai| ai.mode = AiExecutionMode::DirectApi);
+    choose_somewhere(direct, 1, |s| ai_of(s).output_mode == AiOutputMode::ClipboardOnly);
+}
+
+#[test]
+fn api_keys_are_only_passed_on() {
+    let direct = |key: &'static str| {
+        move || {
+            ai_settings(move |ai| {
+                ai.mode = AiExecutionMode::DirectApi;
+                ai.api_key_protected = key.into();
+            })
+        }
+    };
+    let id = Id("ai-key", 0);
+    let with_key = || {
+        let mut studio = direct("")();
+        enter(&mut studio, id, " sk-test ");
+        studio
+    };
+    let studio = with_key();
+    assert_eq!(studio.ai_key, "sk-test");
+    // Nothing is in the settings yet, and leaving the page forgets it.
+    assert!(!format!("{:?}", studio.data.config).contains("sk-test"));
+    finds_event(with_key, 1, |e| matches!(e, DeckEvent::SaveAiApiKey(key) if key == "sk-test"));
+    let mut studio = with_key();
+    studio.open(Page::Smart);
+    assert!(studio.ai_key.is_empty());
+
+    // The text box hides what is typed.
+    let mut ui = Ui::new(canvas(1.0));
+    settle(&mut with_key(), &mut ui);
+    let secret = ui.hot_areas().into_iter().any(|area| {
+        let mut studio = with_key();
+        settle(&mut studio, &mut ui);
+        ui.input.click = Some(area.center());
+        ui.cv.begin(Default::default());
+        studio.frame(&mut ui);
+        ui.close_menu();
+        ui.edit.take().is_some_and(|edit| edit.id == id && edit.secret)
+    });
+    assert!(secret);
+
+    // Removing it takes a second click.
+    let is_clear = |e: &DeckEvent| matches!(e, DeckEvent::ClearAiApiKey);
+    finds_event(direct("secret"), 2, is_clear);
+
+    // It stays when the path of the address changes, but not when the server does.
+    let address = Id("assistant", 3);
+    let mut studio = direct("secret")();
+    enter(&mut studio, address, "https://api.openai.com/v2/chat");
+    assert!(ai_of(&studio).has_saved_key());
+    enter(&mut studio, address, "https://example.com/v1");
+    assert!(!ai_of(&studio).has_saved_key());
+    // A first address is no change.
+    let mut studio = ai_settings(|ai| {
+        ai.provider = AiProvider::CustomApi;
+        ai.api_key_protected = "secret".into();
+    });
+    enter(&mut studio, address, "example.com/v1");
+    assert_eq!(ai_of(&studio).api_url, "https://example.com/v1");
+    assert!(ai_of(&studio).has_saved_key());
+}
+
+#[test]
+fn local_models_are_detected_and_chosen() {
+    let start = || ai_settings(|ai| ai.provider = AiProvider::Ollama);
+    finds_event(start, 1, |e| {
+        matches!(e, DeckEvent::DetectLocalAiModels(AiProvider::Ollama))
+    });
+    let detected = || {
+        let mut studio = start();
+        studio.models_of = Some(AiProvider::Ollama);
+        studio
+    };
+    choose_somewhere(detected, 1, |studio| ai_of(studio).model == "qwen3:8b");
+    let mut studio = start();
+    enter(&mut studio, Id("assistant", 3), "192.168.1.5:11434/v1/chat/completions");
+    let address = "http://192.168.1.5:11434/v1/chat/completions";
+    assert_eq!(ai_of(&studio).api_url, address);
+}
+
+#[test]
+fn any_ai_action_can_get_options_of_its_own() {
+    let data = data();
+    let ask_of = |studio: &Studio| {
+        let draft = studio.picker.as_ref().and_then(|p| p.draft.clone());
+        match draft {
+            Some(RemapAction::AiAction { action }) => Some(action),
+            _ => None,
+        }
+    };
+    let start = |action: AiPromptAction| {
+        let data = data.clone();
+        move || {
+            let action = action.clone();
+            choosing(&data, &RemapAction::AiAction { action })
+        }
+    };
+    let summarize = start(AiPromptAction::SummarizeClipboard);
+    choose_somewhere(&summarize, 1, |studio| match ask_of(studio) {
+        Some(AiPromptAction::AskWithOptions {
+            prompt,
+            screenshot: AiScreenshotMode::SelectWindow,
+            include_selection,
+            ..
+        }) => prompt == "Summarize this text:" && include_selection,
+        _ => false,
+    });
+    // Another cloud tool is asked on its web page, because it has no key here.
+    choose_somewhere(&summarize, 6, |studio| match ask_of(studio) {
+        Some(AiPromptAction::AskWithOptions { provider, mode, .. }) => {
+            provider == Some(AiProvider::Claude) && mode == Some(AiExecutionMode::WebAutoPaste)
+        }
+        _ => false,
+    });
+    let mut ui = Ui::new(canvas(1.0));
+    let picture = start(AiPromptAction::ScreenshotAsk {
+        prompt: "What is this?".into(),
+        screenshot: AiScreenshotMode::FullScreen,
+    });
+    find_area(&mut ui, &picture, |studio| {
+        let ask = ask_of(studio);
+        matches!(ask, Some(AiPromptAction::AskWithOptions { include_selection: true, .. }))
+    });
+    let mut studio = picture();
+    enter(&mut studio, Id("ask", 0), "Why does this fail?");
+    match ask_of(&studio) {
+        Some(AiPromptAction::AskWithOptions {
+            prompt, screenshot, ..
+        }) => assert_eq!(
+            (&*prompt, screenshot),
+            ("Why does this fail?", AiScreenshotMode::FullScreen)
+        ),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -1177,6 +1419,16 @@ fn sheets_menus_and_editors() {
     let mut show = |studio: &mut Studio, name: &str| snapshot(studio, &mut ui, name);
     for (name, action) in edited_actions() {
         show(&mut choosing(&data, &action), &format!("Editor-{name}"));
+    }
+    for (name, provider, mode) in [
+        ("web", AiProvider::ChatGpt, AiExecutionMode::WebAutoPaste),
+        ("direct", AiProvider::Claude, AiExecutionMode::DirectApi),
+        ("local", AiProvider::Ollama, AiExecutionMode::DirectApi),
+    ] {
+        let mut studio = ai_settings(|ai| (ai.provider, ai.mode) = (provider, mode));
+        studio.models_of = Some(provider);
+        studio.ai_key = "sk-example".into();
+        show(&mut studio, &format!("Assistant-{name}"));
     }
     let mut studio = choosing(&data, &RemapAction::ToggleGameMode);
     show(&mut studio, "Picker-category");

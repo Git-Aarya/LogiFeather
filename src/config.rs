@@ -759,7 +759,7 @@ impl AppConfig {
         })
     }
     pub fn save(&self) -> Result<(), String> {
-        self.export_to(&config_path()?)
+        self.write_settings(&config_path()?)
     }
     pub fn import_from(path: &Path) -> Result<Self, String> {
         let data = fs::read_to_string(path).map_err(|e| e.to_string())?;
@@ -770,6 +770,11 @@ impl AppConfig {
         Ok(config)
     }
     pub fn export_to(&self, path: &Path) -> Result<(), String> {
+        let mut backup = self.clone();
+        backup.general.ai_endpoint.api_key_protected.clear();
+        backup.write_settings(path)
+    }
+    fn write_settings(&self, path: &Path) -> Result<(), String> {
         let overrides = self
             .app_profiles
             .iter()
@@ -980,6 +985,16 @@ mod tests {
         c.general.enable_remapping = false;
         assert!(!c.has_any_active_software_hook());
         assert_eq!(c.resolve_binding(MouseBack, None), None);
+    }
+    #[test]
+    fn local_save_retains_protected_key() {
+        let mut config = AppConfig::default();
+        let path = env::temp_dir().join(format!("lf-key-save-{}.toml", std::process::id()));
+        config.general.ai_endpoint.api_key_protected = "test-protected-blob".into();
+        config.write_settings(&path).unwrap();
+        let restored = AppConfig::import_from(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        assert_eq!(restored.general.ai_endpoint, config.general.ai_endpoint);
     }
     #[test]
     fn roundtrip_and_replacement() {

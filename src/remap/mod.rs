@@ -10,12 +10,20 @@ mod hook;
 mod presets;
 mod recorder;
 mod smart;
-mod web;
+pub mod web;
 mod widgets;
 
 pub(crate) use executor::{key_name, parse_key_name};
 pub use presets::{gesture_preset_action, smart_action_presets};
 pub use recorder::MacroRecorder;
+
+pub(crate) fn copy_text(text: &str) -> bool {
+    clipboard::write(text).is_some()
+}
+pub(crate) fn press_paste() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_V};
+    executor::send(&executor::chord_inputs(&[VK_CONTROL, VK_V]));
+}
 
 use crate::{
     catalog::cid_to_logical_trigger,
@@ -45,6 +53,12 @@ pub enum RemapUiEvent {
         title: String,
         message: String,
     },
+    AiResult {
+        title: String,
+        provider: String,
+        text: String,
+    },
+    LocalAiModelsDetected(Vec<String>),
     ForegroundAppChanged {
         exe_name: String,
         profile_name: Option<String>,
@@ -770,6 +784,15 @@ impl RemapEngine {
                 worker.refresh();
             }
         }
+    }
+    pub fn detect_local_models(&self, provider: crate::types::AiProvider) {
+        let shared = self.shared.clone();
+        let _ = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || match web::detect_local_models(provider) {
+                Ok(models) => (shared.callback)(RemapUiEvent::LocalAiModelsDetected(models)),
+                Err(message) => shared.banner(message),
+            });
     }
     pub fn execute_action(&self, action: &RemapAction) {
         executor::execute(&self.shared, action)

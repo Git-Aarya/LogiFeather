@@ -996,6 +996,7 @@ pub struct ReprogControlInfo {
 pub enum SilhouetteKind {
     #[default]
     Generic,
+    MxMaster4,
     ErgoMouse,
     CompactMouse,
     GamingMouse,
@@ -2351,6 +2352,202 @@ impl SystemControlAction {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiProvider {
+    #[default]
+    ChatGpt,
+    Claude,
+    Gemini,
+    Grok,
+    Perplexity,
+    Ollama,
+    LmStudio,
+    CustomApi,
+    CustomWeb,
+}
+
+impl AiProvider {
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::ChatGpt,
+            Self::Claude,
+            Self::Gemini,
+            Self::Grok,
+            Self::Perplexity,
+            Self::Ollama,
+            Self::LmStudio,
+            Self::CustomApi,
+            Self::CustomWeb,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ChatGpt => "ChatGPT",
+            Self::Claude => "Claude",
+            Self::Gemini => "Gemini",
+            Self::Grok => "Grok",
+            Self::Perplexity => "Perplexity",
+            Self::Ollama => "Ollama (Local)",
+            Self::LmStudio => "LM Studio (Local)",
+            Self::CustomApi => "Custom API",
+            Self::CustomWeb => "Custom Web URL",
+        }
+    }
+
+    pub fn default_web_url(self) -> &'static str {
+        match self {
+            Self::ChatGpt => "https://chatgpt.com/",
+            Self::Claude => "https://claude.ai/new",
+            Self::Gemini => "https://gemini.google.com/app",
+            Self::Grok => "https://grok.com/",
+            Self::Perplexity => "https://www.perplexity.ai/",
+            Self::Ollama | Self::LmStudio | Self::CustomApi | Self::CustomWeb => "",
+        }
+    }
+
+    /// URL that pre-populates the prompt box directly when the provider supports query params.
+    pub fn web_query_url(self, encoded_prompt: &str) -> Option<String> {
+        match self {
+            Self::ChatGpt => Some(format!("https://chatgpt.com/?q={encoded_prompt}")),
+            Self::Claude => Some(format!("https://claude.ai/new?q={encoded_prompt}")),
+            Self::Grok => Some(format!("https://grok.com/?q={encoded_prompt}")),
+            Self::Perplexity => Some(format!(
+                "https://www.perplexity.ai/search?q={encoded_prompt}"
+            )),
+            _ => None,
+        }
+    }
+
+    pub fn default_api_url(self) -> &'static str {
+        match self {
+            Self::ChatGpt => "https://api.openai.com/v1/chat/completions",
+            Self::Claude => "https://api.anthropic.com/v1/messages",
+            Self::Gemini => {
+                "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+            }
+            Self::Grok => "https://api.x.ai/v1/chat/completions",
+            Self::Perplexity => "https://api.perplexity.ai/chat/completions",
+            Self::Ollama => "http://127.0.0.1:11434/v1/chat/completions",
+            Self::LmStudio => "http://127.0.0.1:1234/v1/chat/completions",
+            Self::CustomApi | Self::CustomWeb => "",
+        }
+    }
+
+    pub fn default_model(self) -> &'static str {
+        match self {
+            Self::ChatGpt => "gpt-6-luna",
+            Self::Claude => "claude-sonnet-5-6",
+            Self::Gemini => "gemini-3.8-flash",
+            Self::Grok => "grok-4.3",
+            Self::Perplexity => "sonar",
+            Self::Ollama => "llama3.2",
+            Self::LmStudio => "local-model",
+            Self::CustomApi | Self::CustomWeb => "",
+        }
+    }
+
+    pub fn is_local(self) -> bool {
+        matches!(self, Self::Ollama | Self::LmStudio)
+    }
+
+    pub fn supports_web_chat(self) -> bool {
+        matches!(
+            self,
+            Self::ChatGpt
+                | Self::Claude
+                | Self::Gemini
+                | Self::Grok
+                | Self::Perplexity
+                | Self::CustomWeb
+        )
+    }
+
+    pub fn supports_direct_api(self) -> bool {
+        !matches!(self, Self::CustomWeb)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiExecutionMode {
+    /// Free web chat: copies selection, captures optional screenshot, opens AI site & auto-pastes.
+    #[default]
+    WebAutoPaste,
+    /// Direct API (cloud API key or local Ollama / LM Studio server) with optional vision image.
+    DirectApi,
+}
+
+impl AiExecutionMode {
+    pub fn all() -> &'static [Self] {
+        &[Self::WebAutoPaste, Self::DirectApi]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::WebAutoPaste => "Free Web (Auto-Paste)",
+            Self::DirectApi => "Direct API / Local Model",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiScreenshotMode {
+    #[default]
+    None,
+    ActiveWindow,
+    FullScreen,
+    SelectRegion,
+    SelectWindow,
+}
+
+impl AiScreenshotMode {
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::None,
+            Self::ActiveWindow,
+            Self::FullScreen,
+            Self::SelectRegion,
+            Self::SelectWindow,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "No Screenshot",
+            Self::ActiveWindow => "Active Window",
+            Self::FullScreen => "Full Screen",
+            Self::SelectRegion => "Select Screen Area",
+            Self::SelectWindow => "Select a Window",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiOutputMode {
+    #[default]
+    Popup,
+    PasteDirect,
+    ClipboardOnly,
+}
+
+impl AiOutputMode {
+    pub fn all() -> &'static [Self] {
+        &[Self::Popup, Self::PasteDirect, Self::ClipboardOnly]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Popup => "Floating Popup",
+            Self::PasteDirect => "Paste Into App",
+            Self::ClipboardOnly => "Copy to Clipboard",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "ai_action", rename_all = "snake_case")]
 pub enum AiPromptAction {
@@ -2359,22 +2556,69 @@ pub enum AiPromptAction {
     RewriteClipboard,
     FixGrammarClipboard,
     ExplainCodeClipboard,
-    TranslateClipboard { language: String },
-    CustomPrompt { prompt: String },
+    TranslateClipboard {
+        language: String,
+    },
+    CustomPrompt {
+        prompt: String,
+    },
+    ScreenshotAsk {
+        prompt: String,
+        #[serde(default)]
+        screenshot: AiScreenshotMode,
+    },
+    AskWithOptions {
+        #[serde(default)]
+        title: String,
+        prompt: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<AiProvider>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<AiExecutionMode>,
+        #[serde(default)]
+        screenshot: AiScreenshotMode,
+        #[serde(default = "default_true_flag")]
+        include_selection: bool,
+        #[serde(default)]
+        auto_submit: bool,
+    },
 }
 
 impl AiPromptAction {
     pub fn label(&self) -> String {
         match self {
             Self::OpenAssistant => "AI Assistant: Open".to_string(),
-            Self::SummarizeClipboard => "AI: Summarize Clipboard".to_string(),
-            Self::RewriteClipboard => "AI: Rewrite Clipboard".to_string(),
+            Self::SummarizeClipboard => "AI: Summarize Selection".to_string(),
+            Self::RewriteClipboard => "AI: Rewrite Selection".to_string(),
             Self::FixGrammarClipboard => "AI: Fix Grammar".to_string(),
             Self::ExplainCodeClipboard => "AI: Explain Code".to_string(),
             Self::TranslateClipboard { language } => format!("AI: Translate to {language}"),
             Self::CustomPrompt { prompt } => {
                 let short: String = prompt.chars().take(18).collect();
                 format!("AI: {short}")
+            }
+            Self::ScreenshotAsk { screenshot, .. } => {
+                format!("AI: Ask ({})", screenshot.label())
+            }
+            Self::AskWithOptions {
+                title,
+                prompt,
+                provider,
+                screenshot,
+                ..
+            } => {
+                if !title.trim().is_empty() {
+                    return title.clone();
+                }
+                let who = provider.map_or("AI", AiProvider::label);
+                if !prompt.trim().is_empty() {
+                    let short: String = prompt.chars().take(18).collect();
+                    format!("{who}: {short}")
+                } else if *screenshot != AiScreenshotMode::None {
+                    format!("{who}: {}", screenshot.label())
+                } else {
+                    format!("{who}: Ask")
+                }
             }
         }
     }
@@ -2481,27 +2725,101 @@ pub struct GameModePreset {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AiEndpointConfig {
-    /// Web assistant URL opened by `OpenAssistant` (supports `{{clipboard}}`).
+    /// Selected AI tool or local model server (ChatGPT, Claude, Gemini, Grok, Perplexity, Ollama, LM Studio, Custom).
+    pub provider: AiProvider,
+    /// Free web auto-paste or direct cloud/local API execution.
+    pub mode: AiExecutionMode,
+    /// Where direct API responses are delivered (floating popup, paste directly, or clipboard).
+    pub output_mode: AiOutputMode,
+    /// Automatically press Ctrl+C before running an AI prompt to capture highlighted text.
+    pub auto_copy_selection: bool,
+    /// Automatically paste prompt (and captured screenshot) after opening a web AI chat.
+    pub auto_paste_web: bool,
+    /// Automatically press Enter after pasting in web AI chat.
+    pub auto_submit_web: bool,
+    /// Wait time (ms) for web AI page to focus its input box before pasting.
+    pub web_paste_delay_ms: u32,
+    /// Default screenshot attachment mode for standard AI prompts.
+    pub default_screenshot: AiScreenshotMode,
+    /// Custom web URL override (empty uses `provider.default_web_url()`).
     pub chat_url: String,
-    /// Optional JSON chat completions endpoint for direct clipboard AI actions.
+    /// Custom API URL override (empty uses `provider.default_api_url()`).
     pub api_url: String,
-    /// Model identifier sent to `api_url`.
+    /// Model identifier override (empty uses `provider.default_model()`).
     pub model: String,
-    /// Environment variable holding the bearer token for `api_url` (never stored in config).
+    /// Windows DPAPI-protected API key (base64, machine/user-local, stripped on config export).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub api_key_protected: String,
+    /// Optional fallback environment variable holding an API key.
     pub api_key_env: String,
-    /// Optional system instruction prepended to clipboard AI actions.
+    /// Optional system instruction prepended to direct API prompts.
     pub system_prompt: String,
 }
 
 impl Default for AiEndpointConfig {
     fn default() -> Self {
         Self {
+            provider: AiProvider::ChatGpt,
+            mode: AiExecutionMode::WebAutoPaste,
+            output_mode: AiOutputMode::Popup,
+            auto_copy_selection: true,
+            auto_paste_web: true,
+            auto_submit_web: false,
+            web_paste_delay_ms: 2200,
+            default_screenshot: AiScreenshotMode::None,
             chat_url: String::new(),
             api_url: String::new(),
             model: String::new(),
-            api_key_env: "AI_API_KEY".to_string(),
+            api_key_protected: String::new(),
+            api_key_env: String::new(),
             system_prompt: "Respond concisely with only the requested result.".to_string(),
         }
+    }
+}
+
+impl AiEndpointConfig {
+    pub fn effective_mode(&self) -> AiExecutionMode {
+        if self.provider.is_local() || self.provider == AiProvider::CustomApi {
+            AiExecutionMode::DirectApi
+        } else if self.provider == AiProvider::CustomWeb {
+            AiExecutionMode::WebAutoPaste
+        } else {
+            self.mode
+        }
+    }
+
+    pub fn effective_web_url<'a>(&'a self, provider: AiProvider, fallback: &'a str) -> &'a str {
+        if provider == self.provider && !self.chat_url.trim().is_empty() {
+            self.chat_url.trim()
+        } else if !provider.default_web_url().is_empty() {
+            provider.default_web_url()
+        } else if !self.chat_url.trim().is_empty() {
+            self.chat_url.trim()
+        } else {
+            fallback
+        }
+    }
+
+    pub fn effective_api_url(&self, provider: AiProvider) -> String {
+        let model = self.effective_model(provider);
+        let raw = if provider == self.provider && !self.api_url.trim().is_empty() {
+            self.api_url.trim()
+        } else {
+            provider.default_api_url()
+        };
+        raw.replace("{model}", model)
+    }
+
+    pub fn effective_model(&self, provider: AiProvider) -> &str {
+        if provider == self.provider && !self.model.trim().is_empty() {
+            self.model.trim()
+        } else {
+            provider.default_model()
+        }
+    }
+
+    pub fn has_saved_key(&self) -> bool {
+        !self.api_key_protected.trim().is_empty()
     }
 }
 

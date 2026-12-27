@@ -213,7 +213,7 @@ fn io_action(shared: &Shared, action: &RemapAction) {
                     general.prompt_builder_url.clone(),
                 )
             };
-            web::prompt(&endpoint, &fallback, action)
+            web::prompt(shared, &endpoint, &fallback, action)
         }
         _ => return,
     };

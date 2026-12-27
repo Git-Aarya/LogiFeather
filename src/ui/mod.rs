@@ -1,6 +1,8 @@
 pub mod actions_ring;
+pub mod ai_popup;
 mod art;
 pub mod canvas;
+pub mod capture;
 mod keys;
 pub mod plugins_catalog;
 mod studio;

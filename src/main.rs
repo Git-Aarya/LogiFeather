@@ -203,10 +203,24 @@ fn run_cli_status_probe() {
         if let Some(lt) = &d.lighting {
             println!("      Lighting interface: {:?}", lt.protocol);
         }
+        if !d.controls.is_empty() && std::env::args().any(|a| a == "--probe") {
+            let list: Vec<String> = d
+                .controls
+                .iter()
+                .map(|c| {
+                    format!(
+                        "0x{:04X}:{} (tid=0x{:04X} flags=0x{:04X} div={})",
+                        c.cid, c.name, c.tid, c.flags, c.divertable
+                    )
+                })
+                .collect();
+            println!("      Controls ({}): {}", list.len(), list.join(", "));
+        }
     }
 }
 
 struct AppController {
+    local_ai_models: Rc<Vec<String>>,
     hwnd: HWND,
     config: AppConfig,
     startup_registered: bool,
@@ -302,6 +316,7 @@ fn run_tray_application(start_minimized_flag: bool, open_flag: bool) {
         let should_open_deck =
             open_flag || !start_minimized_flag && !config.general.start_minimized;
         let mut controller = Box::new(AppController {
+            local_ai_models: Rc::default(),
             hwnd,
             config,
             startup_registered,
@@ -379,6 +394,7 @@ impl AppController {
             foreground_exe: self.foreground_exe.clone(),
             active_profile: self.active_profile_name.clone(),
             banner: self.status_banner.clone(),
+            local_ai_models: self.local_ai_models.clone(),
         }
     }
 
@@ -922,6 +938,18 @@ impl AppController {
                     needs_ui_sync = true;
                 }
                 RemapUiEvent::ReleaseActionsRingTrigger => self.on_ring_trigger_released(),
+                RemapUiEvent::AiResult {
+                    title,
+                    provider,
+                    text,
+                } => {
+                    logifeather::ui::ai_popup::show_ai_popup(title, provider, text);
+                }
+                RemapUiEvent::LocalAiModelsDetected(models) => {
+                    self.set_banner(format!("Found {} local models", models.len()));
+                    self.local_ai_models = Rc::new(models);
+                    needs_ui_sync = true;
+                }
                 RemapUiEvent::HardwareAction(cmd) => {
                     if let HardwareCommand::SetLighting { device_id, .. } = &cmd {
                         self.remember(&device_id.clone(), &cmd);
@@ -990,6 +1018,26 @@ impl AppController {
                     });
                 }
                 DeckEvent::Notice(text) => self.set_banner(text),
+                DeckEvent::SaveAiApiKey(plain) => {
+                    match logifeather::remap::web::protect_owned_key(plain) {
+                        Ok(key) => {
+                            self.config.general.ai_endpoint.api_key_protected = key;
+                            changed = true;
+                            self.set_banner("API key protected for this Windows account".into());
+                        }
+                        Err(error) => self.set_banner(error),
+                    }
+                }
+                DeckEvent::ClearAiApiKey => {
+                    self.config.general.ai_endpoint.api_key_protected.clear();
+                    changed = true;
+                    self.set_banner("Saved API key removed".into());
+                }
+                DeckEvent::DetectLocalAiModels(provider) => {
+                    self.local_ai_models = Rc::default();
+                    self.set_banner(format!("Checking {} for local models", provider.label()));
+                    self.remap_engine.detect_local_models(provider);
+                }
                 DeckEvent::Refresh => self.refresh_devices(),
                 DeckEvent::Quit => unsafe { PostQuitMessage(0) },
             }

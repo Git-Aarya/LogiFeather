@@ -300,55 +300,164 @@ impl Studio {
         device: &DeviceSnapshot,
         shape: &DeviceSilhouette,
     ) {
-        const CHIP: (f32, f32) = (202.0, 44.0);
-        const PER_SIDE: usize = 5;
-        let row = card.row(312.0);
-        let drawing = RectF::xywh(row.center().0 - 95.0, row.top + 4.0, 190.0, 300.0);
+        const CHIP_W: f32 = 194.0;
+        const CHIP_H: f32 = 42.0;
+
+        let thumbwheel_spots: Vec<usize> = shape
+            .hotspots
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| is_thumbwheel(h.trigger))
+            .map(|(i, _)| i)
+            .collect();
+        let main_spots: Vec<usize> = shape
+            .hotspots
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| !is_thumbwheel(h.trigger))
+            .map(|(i, _)| i)
+            .collect();
+
+        let stage = card.row(330.0);
+        let stage_cx = stage.center().0;
+        let stage_cy = stage.center().1;
+
+        // Subtle showcase pedestal glow behind the mouse illustration.
+        ui.cv.fill_circle(
+            stage_cx,
+            stage_cy + 4.0,
+            128.0,
+            Rgba::hex_alpha(0x1E2538, 90),
+        );
+        ui.cv.stroke_circle(
+            stage_cx,
+            stage_cy + 4.0,
+            128.0,
+            1.0,
+            Rgba::hex_alpha(0x36405C, 80),
+        );
+
+        let drawing = RectF::xywh(stage_cx - 104.0, stage.top + 8.0, 208.0, 314.0);
         if shape.kind != SilhouetteKind::Generic {
             art::draw_mouse(&mut ui.cv, shape.kind, drawing);
         }
-        // Chips go to the nearer side unless it is full.
-        let mut by_x: Vec<usize> = (0..shape.hotspots.len()).collect();
-        by_x.sort_by(|a, b| shape.hotspots[*a].x.total_cmp(&shape.hotspots[*b].x));
-        let near = by_x.iter().filter(|i| shape.hotspots[**i].x < 0.35).count();
-        let left = near
-            .min(PER_SIDE)
-            .max(by_x.len().saturating_sub(PER_SIDE).min(PER_SIDE));
-        let (left_side, right_side) = by_x.split_at(left);
+
+        // Split non-thumbwheel controls cleanly by physical side (left buttons vs top/right)
+        // so leader lines NEVER cross the mouse silhouette or each other.
+        let mut left_side: Vec<usize> = main_spots
+            .iter()
+            .copied()
+            .filter(|&i| shape.hotspots[i].x < 0.42)
+            .collect();
+        let mut right_side: Vec<usize> = main_spots
+            .iter()
+            .copied()
+            .filter(|&i| shape.hotspots[i].x >= 0.42)
+            .collect();
+        left_side.sort_by(|&a, &b| shape.hotspots[a].y.total_cmp(&shape.hotspots[b].y));
+        right_side.sort_by(|&a, &b| shape.hotspots[a].y.total_cmp(&shape.hotspots[b].y));
+
         let mut dots = Vec::new();
         for (side, on_left) in [(left_side, true), (right_side, false)] {
-            let mut side = side.to_vec();
-            side.sort_unstable();
-            let space = row.height() / side.len().max(PER_SIDE) as f32;
-            let top = row.center().1 - space * side.len() as f32 * 0.5;
-            for (line, index) in side.into_iter().enumerate() {
-                let hotspot = &shape.hotspots[index];
-                let cy = top + (line as f32 + 0.5) * space;
-                let (chip_x, edge, bend) = if on_left {
-                    (row.left, row.left + CHIP.0, 16.0)
+            if side.is_empty() {
+                continue;
+            }
+            // Place each chip as close to its physical hotspot Y as possible while keeping
+            // a clean non-overlapping vertical gap between chips.
+            let min_gap = CHIP_H + 10.0;
+            let min_cy = stage.top + CHIP_H * 0.5 + 8.0;
+            let max_cy = stage.bottom - CHIP_H * 0.5 - 8.0;
+            let mut centers: Vec<f32> = side
+                .iter()
+                .map(|&idx| {
+                    let py = drawing.top + shape.hotspots[idx].y * drawing.height();
+                    py.clamp(min_cy, max_cy)
+                })
+                .collect();
+            for i in 1..centers.len() {
+                if centers[i] < centers[i - 1] + min_gap {
+                    centers[i] = centers[i - 1] + min_gap;
+                }
+            }
+            if let Some(&last) = centers.last() {
+                if last > max_cy {
+                    let shift = last - max_cy;
+                    for c in &mut centers {
+                        *c -= shift;
+                    }
+                    for i in (0..centers.len().saturating_sub(1)).rev() {
+                        if centers[i] > centers[i + 1] - min_gap {
+                            centers[i] = centers[i + 1] - min_gap;
+                        }
+                    }
+                }
+            }
+
+            for (idx, cy) in side.into_iter().zip(centers) {
+                let hotspot = &shape.hotspots[idx];
+                let chip_x = if on_left {
+                    stage.left
                 } else {
-                    (row.right - CHIP.0, row.right - CHIP.0, -16.0)
+                    stage.right - CHIP_W
                 };
-                let h = CHIP.1.min(space - 4.0);
-                let chip = RectF::xywh(chip_x, cy - h * 0.5, CHIP.0, h);
+                let chip = RectF::xywh(chip_x, cy - CHIP_H * 0.5, CHIP_W, CHIP_H);
                 let spot = (
                     drawing.left + hotspot.x * drawing.width(),
                     drawing.top + hotspot.y * drawing.height(),
                 );
-                let color = if self.control == Some(hotspot.trigger) {
+                let selected = self.control == Some(hotspot.trigger);
+                let hovered = ui.hovered(chip)
+                    || ui.hovered(RectF::xywh(spot.0 - 11.0, spot.1 - 11.0, 22.0, 22.0));
+                let line_col = if selected {
                     COLOR_ACCENT_TEXT
+                } else if hovered {
+                    COLOR_TEXT_SECONDARY
                 } else {
-                    COLOR_TEXT_TERTIARY.with_alpha(120)
+                    Rgba::hex_alpha(0x646E85, 115)
                 };
+                let edge_x = if on_left { chip.right } else { chip.left };
+                let elbow_x = if on_left {
+                    (edge_x + 18.0).min(spot.0 - 12.0)
+                } else {
+                    (edge_x - 18.0).max(spot.0 + 12.0)
+                };
+                let thickness = if selected { 1.7 } else { 1.1 };
                 ui.cv
-                    .stroke_path(&[(edge, cy), (edge + bend, cy), spot], 1.2, color);
+                    .stroke_path(&[(edge_x, cy), (elbow_x, cy), spot], thickness, line_col);
                 self.control_chip(ui, chip, device, hotspot);
                 dots.push((spot, hotspot));
             }
         }
-        // On top of every line.
+
+        // Thumbwheel dots live on the physical wheel too, while their chips sit neatly in a
+        // paired bar directly below the mouse (zero lines crossing over the mouse body!).
+        for &idx in &thumbwheel_spots {
+            let hotspot = &shape.hotspots[idx];
+            let spot = (
+                drawing.left + hotspot.x * drawing.width(),
+                drawing.top + hotspot.y * drawing.height(),
+            );
+            dots.push((spot, hotspot));
+        }
         for (spot, hotspot) in dots {
             self.control_dot(ui, spot, device, hotspot);
+        }
+
+        if !thumbwheel_spots.is_empty() {
+            let bar = card.row(CHIP_H + 8.0);
+            let pair_w = (CHIP_W * 2.0 + 14.0).min(bar.width());
+            let each_w = (pair_w - 14.0) * 0.5;
+            let start_x = bar.center().0 - pair_w * 0.5;
+            for (slot, &idx) in thumbwheel_spots.iter().take(2).enumerate() {
+                let hotspot = &shape.hotspots[idx];
+                let chip = RectF::xywh(
+                    start_x + slot as f32 * (each_w + 14.0),
+                    bar.top + 4.0,
+                    each_w,
+                    CHIP_H,
+                );
+                self.control_chip(ui, chip, device, hotspot);
+            }
         }
     }
 
@@ -394,22 +503,39 @@ impl Studio {
         device: &DeviceSnapshot,
         hotspot: &ControlHotspot,
     ) {
-        if ui.clicked(RectF::xywh(x - 9.0, y - 9.0, 18.0, 18.0)) {
+        let hit = RectF::xywh(x - 9.0, y - 9.0, 18.0, 18.0);
+        if ui.clicked(hit) {
             self.control = Some(hotspot.trigger);
         }
         let assigned = self.binding(device, hotspot.trigger, self.gshift);
         let assigned = assigned.effective(&self.data.config) != RemapAction::Passthrough;
         let selected = self.control == Some(hotspot.trigger);
+        let hovered = ui.hovered(hit);
+        let subtle_wheel = is_thumbwheel(hotspot.trigger) && !selected && !hovered;
+        let outer_r = if subtle_wheel { 3.6 } else { 5.0 };
+        let inner_r = if subtle_wheel { 2.2 } else { 3.4 };
         if selected {
-            ui.cv.fill_circle(x, y, 10.0, COLOR_ACCENT.with_alpha(110));
+            ui.cv.fill_circle(x, y, 8.8, COLOR_ACCENT.with_alpha(115));
+        } else if hovered {
+            ui.cv
+                .fill_circle(x, y, 7.5, COLOR_TEXT_PRIMARY.with_alpha(45));
         }
-        ui.cv.fill_circle(x, y, 6.0, COLOR_TEXT_PRIMARY);
+        ui.cv.fill_circle(
+            x,
+            y,
+            outer_r,
+            if subtle_wheel {
+                COLOR_TEXT_PRIMARY.with_alpha(190)
+            } else {
+                COLOR_TEXT_PRIMARY
+            },
+        );
         let color = if assigned || selected {
             COLOR_ACCENT
         } else {
             COLOR_TEXT_TERTIARY
         };
-        ui.cv.fill_circle(x, y, 4.2, color);
+        ui.cv.fill_circle(x, y, inner_r, color);
     }
 
     /// Shows an action with buttons to change it, reset it and try it.

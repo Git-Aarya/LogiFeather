@@ -90,12 +90,20 @@ impl Clipboard {
             return None;
         }
         let units: Vec<_> = text.encode_utf16().chain([0]).collect();
+        self.write_bytes(TEXT, unsafe {
+            std::slice::from_raw_parts(units.as_ptr().cast(), units.len() * 2)
+        })
+    }
+    fn write_bytes(&self, format: u32, bytes: &[u8]) -> Option<()> {
+        if bytes.is_empty() {
+            return None;
+        }
         unsafe {
-            let h = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2).ok()?;
+            let h = GlobalAlloc(GMEM_MOVEABLE, bytes.len()).ok()?;
             if let Some(locked) = Locked::new(h) {
-                std::ptr::copy_nonoverlapping(units.as_ptr(), locked.1, units.len());
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), locked.1.cast(), bytes.len());
                 drop(locked);
-                if EmptyClipboard().is_ok() && SetClipboardData(TEXT, HANDLE(h.0)).is_ok() {
+                if EmptyClipboard().is_ok() && SetClipboardData(format, HANDLE(h.0)).is_ok() {
                     return Some(());
                 }
             }
@@ -103,6 +111,22 @@ impl Clipboard {
             None
         }
     }
+}
+pub fn write_dib(bytes: &[u8]) -> Option<()> {
+    const CF_DIB: u32 = 8;
+    Clipboard::open()?.write_bytes(CF_DIB, bytes)
+}
+pub fn copy_selection_or_read() -> Option<String> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_C, VK_CONTROL};
+    let before = unsafe { GetClipboardSequenceNumber() };
+    super::executor::send(&super::executor::chord_inputs(&[VK_CONTROL, VK_C]));
+    for _ in 0..8 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        if unsafe { GetClipboardSequenceNumber() } != before {
+            break;
+        }
+    }
+    read()
 }
 pub(super) fn read() -> Option<String> {
     Clipboard::open()?.read()

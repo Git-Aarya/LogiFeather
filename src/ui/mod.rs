@@ -2,6 +2,7 @@ pub mod actions_ring;
 mod art;
 pub mod canvas;
 mod keys;
+pub mod plugins_catalog;
 mod studio;
 pub mod system;
 pub mod theme;

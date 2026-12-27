@@ -2,6 +2,8 @@
 //! recorder, so every screen can be drawn in tests.
 
 mod assignments;
+mod haptics;
+mod keycontrol;
 mod lighting;
 mod onboard;
 mod picker;
@@ -26,8 +28,9 @@ use super::widgets::{icon, Card, Id, Style, Ui, F, GAP};
 use crate::config::{AppConfig, SavedDeviceSettings};
 use crate::remap::{key_name, MacroRecorder};
 use crate::types::{
-    ActionsRingSlice, DeviceControlAction, DeviceSnapshot, HardwareCommand, KeyMod, LogicalTrigger,
-    MediaAction, OnboardSlotProfile, PerKeyColors, ReceiverInfo, RemapAction, SysAction,
+    ActionsRingSlice, DeviceControlAction, DeviceSnapshot, HardwareCommand, KeyMod,
+    KeycontrolLayer, LogicalTrigger, MediaAction, OnboardSlotProfile, PerKeyColors, ReceiverInfo,
+    RemapAction, RingDialKind, SysAction,
 };
 
 pub const WIDTH: f32 = 980.0;
@@ -103,6 +106,8 @@ pub enum FilePurpose {
     ProfileProgram(Option<usize>),
     PickerProgram,
     StepProgram(StepRef),
+    /// The program that starts the smart action with this ID.
+    TriggerProgram(String),
 }
 
 /// A step of a saved smart action.
@@ -117,6 +122,8 @@ pub struct StepRef {
 enum Capture {
     Picker,
     Step(StepRef),
+    /// The shortcut that starts the smart action with this ID.
+    Hotkey(String),
     OnboardButton(usize),
 }
 
@@ -136,35 +143,66 @@ pub struct DeckData {
 enum Page {
     Sensitivity,
     Assignments,
+    Ring,
+    Haptics,
     Onboard,
     Lighting,
     Smart,
-    Ring,
     Profiles,
     Settings,
 }
 
 impl Page {
-    const ALL: [(Self, &'static str, &'static str); 8] = [
-        (Self::Sensitivity, "Sensitivity & Scroll", icon::SPEED),
-        (Self::Assignments, "Assignments & G-Shift", icon::MOUSE),
-        (Self::Onboard, "Onboard Memory", icon::SAVE),
-        (Self::Lighting, "LIGHTSYNC & Keys", icon::COLOR),
-        (Self::Smart, "Smart Actions", icon::LIGHTNING),
-        (Self::Ring, "Actions Ring", icon::RING),
-        (Self::Profiles, "App Profiles", icon::APPS),
-        (Self::Settings, "Pairing, Flow & Settings", icon::SETTINGS),
-    ];
-    fn title(self) -> &'static str {
-        Self::ALL.iter().find(|(p, ..)| *p == self).unwrap().1
-    }
     /// Whether the page is about the selected device rather than the whole program.
     fn is_for_device(self) -> bool {
-        matches!(
-            self,
-            Self::Sensitivity | Self::Assignments | Self::Onboard | Self::Lighting
-        )
+        !matches!(self, Self::Smart | Self::Profiles | Self::Settings)
     }
+}
+
+const HAPTICS_ICON: &str = "\u{E877}";
+
+/// A page with its name and icon.
+type NavItem = (Page, &'static str, &'static str);
+
+const GLOBAL_PAGES: [NavItem; 3] = [
+    (Page::Smart, "Smart Actions", icon::LIGHTNING),
+    (Page::Profiles, "App Profiles", icon::APPS),
+    (Page::Settings, "Pairing, Flow & Settings", icon::SETTINGS),
+];
+
+/// The pages that make sense for a device, most important first.
+fn device_pages(device: &DeviceSnapshot, ring_on_all_mice: bool) -> Vec<NavItem> {
+    let onboard = device
+        .supports_onboard_memory()
+        .then_some((Page::Onboard, "Onboard Memory", icon::SAVE));
+    let lighting = device
+        .supports_lighting()
+        .then_some((Page::Lighting, "LIGHTSYNC RGB", icon::COLOR));
+    if device.is_keyboard() {
+        let keys = (Page::Assignments, "KEYCONTROL & Keys", icon::KEYBOARD);
+        return [Some(keys), lighting, onboard].into_iter().flatten().collect();
+    }
+    let (pointer, buttons) = match (device.is_mouse(), device.is_mx_series()) {
+        (true, true) => ("Point & Scroll", "Buttons & Gestures"),
+        (true, false) => ("Sensitivity (DPI)", "Assignments & G-Shift"),
+        // Headsets and devices that do not say what they are.
+        (false, _) => ("Device", "Assignments"),
+    };
+    let buttons = (device.is_mouse() || !device.controls.is_empty())
+        .then_some((Page::Assignments, buttons, icon::MOUSE));
+    let ring = device
+        .supports_actions_ring(ring_on_all_mice)
+        .then_some((Page::Ring, "Actions Ring", icon::RING));
+    let haptics = device
+        .supports_haptics()
+        .then_some((Page::Haptics, "Haptics", HAPTICS_ICON));
+    let pointer = Some((Page::Sensitivity, pointer, icon::SPEED));
+    let pages = if device.is_mx_series() {
+        [pointer, buttons, ring, haptics, lighting, onboard]
+    } else {
+        [pointer, buttons, onboard, lighting, haptics, ring]
+    };
+    pages.into_iter().flatten().collect()
 }
 
 /// Which set of bindings is being edited.
@@ -191,6 +229,11 @@ pub struct Studio {
     scope: Scope,
     gshift: bool,
     control: Option<LogicalTrigger>,
+    /// Layer of the keyboard page, and the key selected there as a HID usage ID.
+    layer: KeycontrolLayer,
+    key: Option<u8>,
+    /// Clicks on keys choose what Game Mode turns off instead of selecting the key.
+    picks_game_keys: bool,
 
     /// Onboard slots with edits that are not written yet, by device and slot.
     drafts: BTreeMap<(String, u8), OnboardSlotProfile>,
@@ -205,6 +248,12 @@ pub struct Studio {
     paint_draft: Option<PerKeyColors>,
     /// Hue of the color editor, which gray colors do not carry.
     hue: f32,
+    /// `None` follows the effect that the device shows.
+    lighting_tab: Option<lighting::Tab>,
+    /// Frame of the animation that is being painted.
+    frame: usize,
+    /// The color editor of the audio visualizer changes the second color.
+    second_color: bool,
     smart_id: Option<String>,
     smart_release: bool,
     recorder: Option<(MacroRecorder, String, bool)>,
@@ -219,7 +268,7 @@ pub struct Studio {
 
 impl Studio {
     pub fn new(data: DeckData) -> Self {
-        Self {
+        let mut studio = Self {
             data,
             outbox: Vec::new(),
             requests: Vec::new(),
@@ -233,6 +282,9 @@ impl Studio {
             scope: Scope::Device,
             gshift: false,
             control: None,
+            layer: KeycontrolLayer::Base,
+            key: None,
+            picks_game_keys: false,
             drafts: BTreeMap::new(),
             onboard_slot: None,
             memory_requested: BTreeSet::new(),
@@ -240,6 +292,9 @@ impl Studio {
             paint_rgb: [0x00, 0x47, 0xFF],
             paint_draft: None,
             hue: 223.0,
+            lighting_tab: None,
+            frame: 0,
+            second_color: false,
             smart_id: None,
             smart_release: false,
             recorder: None,
@@ -248,7 +303,9 @@ impl Studio {
             ring_child: None,
             profile: 0,
             programs: Vec::new(),
-        }
+        };
+        studio.leave_hidden_page();
+        studio
     }
 
     // --- Requests ------------------------------------------------------------------------
@@ -301,6 +358,7 @@ impl Studio {
                 }
             }
             FilePurpose::StepProgram(step) => self.set_step_program(step, path),
+            FilePurpose::TriggerProgram(id) => self.set_trigger_program(&id, program()),
         }
     }
 
@@ -314,6 +372,60 @@ impl Studio {
         }
         self.ring_scope = self.ring_scope.filter(|i| *i < profiles);
         self.profile = self.profile.min(profiles.saturating_sub(1));
+        self.leave_hidden_page();
+    }
+
+    /// Pages of the selected device, followed by those for the whole program.
+    fn visible_pages(&self) -> Vec<NavItem> {
+        let ring_on_all_mice = self.data.config.general.actions_ring_all_mice;
+        let device = self.data.snapshots.get(self.device_index());
+        let mut pages = match device {
+            Some(device) => device_pages(device, ring_on_all_mice),
+            None => vec![(Page::Sensitivity, "Connect a device", icon::MOUSE)],
+        };
+        pages.extend(GLOBAL_PAGES);
+        pages
+    }
+
+    fn shows(&self, page: Page) -> bool {
+        self.visible_pages().iter().any(|(p, ..)| *p == page)
+    }
+
+    /// Goes to the first page when the open one does not exist for the selected device.
+    fn leave_hidden_page(&mut self) {
+        if !self.shows(self.page) {
+            self.open(self.visible_pages()[0].0);
+        }
+    }
+
+    fn select_device(&mut self, id: &str) {
+        self.device = Some(id.to_owned());
+        self.control = None;
+        self.key = None;
+        self.picks_game_keys = false;
+        self.onboard_slot = None;
+        self.lighting_tab = None;
+        self.paint_draft = None;
+        self.frame = 0;
+        let page = if self.page.is_for_device() && self.shows(self.page) {
+            self.page
+        } else {
+            self.visible_pages()[0].0
+        };
+        self.open(page);
+    }
+
+    /// The selected device if it has `page`, or else the first one that does.
+    fn device_with(&self, page: Page) -> Option<String> {
+        let ring_on_all_mice = self.data.config.general.actions_ring_all_mice;
+        let has_page = |device: &&DeviceSnapshot| {
+            let pages = device_pages(device, ring_on_all_mice);
+            pages.iter().any(|(p, ..)| *p == page)
+        };
+        let devices = &self.data.snapshots;
+        let selected = devices.get(self.device_index()).filter(has_page);
+        let device = selected.or_else(|| devices.iter().find(has_page));
+        device.map(|d| d.id.clone())
     }
 
     fn device_index(&self) -> usize {
@@ -374,6 +486,7 @@ impl Studio {
                 }
             }
             Some(Capture::Step(step)) => self.set_step_keys(step, modifiers, key),
+            Some(Capture::Hotkey(id)) => self.set_hotkey(&id, modifiers, key),
             Some(Capture::OnboardButton(index)) => self.set_onboard_key(index, modifiers, &key),
             None => {}
         }
@@ -403,10 +516,11 @@ impl Studio {
             match self.page {
                 Page::Sensitivity => self.sensitivity_page(ui, at),
                 Page::Assignments => self.assignments_page(ui, at),
+                Page::Ring => self.ring_page(ui, at),
+                Page::Haptics => self.haptics_page(ui, at),
                 Page::Onboard => self.onboard_page(ui, at),
                 Page::Lighting => self.lighting_page(ui, at),
                 Page::Smart => self.smart_page(ui, at),
-                Page::Ring => self.ring_page(ui, at),
                 Page::Profiles => self.profiles_page(ui, at),
                 Page::Settings => self.settings_page(ui, at),
             }
@@ -430,10 +544,13 @@ impl Studio {
 
     fn header(&mut self, ui: &mut Ui) {
         let title = RectF::new(RAIL_W + MARGIN, 0.0, WIDTH - 130.0, HEADER_H);
-        ui.text(title, self.page.title(), F::Title, COLOR_TEXT_PRIMARY, Left);
+        let pages = self.visible_pages();
+        let name = pages.iter().find(|(p, ..)| *p == self.page);
+        let name = name.map_or("", |(_, name, _)| *name);
+        ui.text(title, name, F::Title, COLOR_TEXT_PRIMARY, Left);
         if self.page.is_for_device() {
             if let Some(device) = self.data.snapshots.get(self.device_index()) {
-                let left = title.left + ui.text_width(self.page.title(), F::Title) + 14.0;
+                let left = title.left + ui.text_width(name, F::Title) + 14.0;
                 let version = device.firmware_version.as_deref().unwrap_or_default();
                 let text = format!("{}   {version}", device.name);
                 let area = RectF {
@@ -498,41 +615,59 @@ impl Studio {
         let area = pill.inset(26.0, 0.0);
         ui.text(area, label, F::Small, COLOR_TEXT_SECONDARY, Left);
 
+        const DEVICES_TOP: f32 = 98.0;
+        const DEVICE_H: f32 = 52.0;
+        let pages = self.visible_pages();
+        let (device_pages, global_pages) = pages.split_at(pages.len() - GLOBAL_PAGES.len());
+        // The pages for the whole program stay at the bottom, whatever is above them.
+        let global_top = HEIGHT - 32.0 - nav_height(global_pages);
         let devices = self.data.snapshots.clone();
         let selected = self.device_index();
-        let mut y = 98.0;
+        let room = global_top - 16.0 - nav_height(device_pages) - DEVICES_TOP;
+        let count = ((room / DEVICE_H) as usize).clamp(1, devices.len().max(1));
+        // Keeps the selected device away from the ends, so that all of them can be reached.
+        let first = selected
+            .saturating_sub(count / 2)
+            .min(devices.len().saturating_sub(count));
+        let mut y = DEVICES_TOP;
         if devices.is_empty() {
             let text = "No Logitech device found. Connect one and choose refresh.";
-            ui.paragraph(18.0, y, RAIL_W - 36.0, text, COLOR_TEXT_TERTIARY);
+            y += ui.paragraph(18.0, y, RAIL_W - 36.0, text, COLOR_TEXT_TERTIARY) + 10.0;
         }
-        // The navigation below leaves room for five devices.
-        let first = selected.saturating_sub(4);
-        for (i, device) in devices.iter().enumerate().skip(first).take(5) {
+        for (i, device) in devices.iter().enumerate().skip(first).take(count) {
             let row = RectF::xywh(10.0, y, RAIL_W - 20.0, 48.0);
             if ui.clicked(row) {
-                self.device = Some(device.id.clone());
-                self.control = None;
-                self.onboard_slot = None;
-                if self.page.is_for_device() {
-                    self.open(self.page);
-                } else {
-                    self.open(Page::Sensitivity);
-                }
+                self.select_device(&device.id);
             }
             device_row(ui, row, device, i == selected, self.low_battery());
-            y += 52.0;
+            y += DEVICE_H;
         }
+        self.nav_section(ui, y + 2.0, "DEVICE", device_pages);
+        let line = global_top - 6.0;
+        ui.cv
+            .draw_line(18.0, line, RAIL_W - 18.0, line, 1.0, COLOR_BORDER);
+        self.nav_section(ui, global_top, "GLOBAL", global_pages);
 
-        let mut y = HEIGHT - 32.0 - 34.0 * Page::ALL.len() as f32;
-        for (page, title, glyph) in Page::ALL {
-            let row = RectF::xywh(10.0, y, RAIL_W - 20.0, 32.0);
+        let (private_mb, _) = current_memory_stats_mb();
+        let memory = RectF::new(18.0, HEIGHT - 28.0, RAIL_W - 14.0, HEIGHT - 4.0);
+        let text = format!("{private_mb:.1} MB");
+        ui.text(memory, "Memory", F::Small, COLOR_TEXT_TERTIARY, Left);
+        ui.text(memory, &text, F::Mono, COLOR_TEXT_TERTIARY, Right);
+    }
+
+    fn nav_section(&mut self, ui: &mut Ui, top: f32, title: &str, pages: &[NavItem]) {
+        let heading = RectF::xywh(18.0, top, RAIL_W - 36.0, NAV_HEADING_H);
+        ui.text(heading, title, F::Mono, COLOR_TEXT_TERTIARY, Left);
+        let mut y = heading.bottom;
+        for &(page, title, glyph) in pages {
+            let row = RectF::xywh(10.0, y, RAIL_W - 20.0, NAV_ROW_H - 2.0);
             if ui.clicked(row) {
                 self.open(page);
             }
             let active = self.page == page;
             if active {
                 ui.cv.fill_rounded_rect(row, 9.0, COLOR_ACCENT_SOFT);
-                let mark = RectF::xywh(row.left, row.top + 8.0, 3.0, 16.0);
+                let mark = RectF::xywh(row.left, row.top + 7.0, 3.0, 16.0);
                 ui.cv.fill_rounded_rect(mark, 1.5, COLOR_ACCENT_TEXT);
             } else if ui.hovered(row) {
                 ui.cv.fill_rounded_rect(row, 9.0, COLOR_SURFACE_RAISED);
@@ -542,17 +677,12 @@ impl Studio {
             } else {
                 COLOR_TEXT_SECONDARY
             };
-            let glyph_area = RectF::xywh(row.left + 8.0, row.top, 24.0, 32.0);
+            let glyph_area = RectF::xywh(row.left + 8.0, row.top, 24.0, row.height());
             ui.icon(glyph_area, glyph, color);
             let text = RectF::new(row.left + 38.0, row.top, row.right - 4.0, row.bottom);
             ui.text(text, title, F::Small, color, Left);
-            y += 34.0;
+            y += NAV_ROW_H;
         }
-        let (private_mb, _) = current_memory_stats_mb();
-        let memory = RectF::new(18.0, HEIGHT - 28.0, RAIL_W - 14.0, HEIGHT - 4.0);
-        let text = format!("{private_mb:.1} MB");
-        ui.text(memory, "Memory", F::Small, COLOR_TEXT_TERTIARY, Left);
-        ui.text(memory, &text, F::Mono, COLOR_TEXT_TERTIARY, Right);
     }
 
     fn low_battery(&self) -> u8 {
@@ -588,6 +718,13 @@ impl Studio {
                     New devices for a receiver are added under Pairing, Flow & Settings.";
         self.empty_page(ui, at, "No device connected", text)
     }
+}
+
+const NAV_HEADING_H: f32 = 22.0;
+const NAV_ROW_H: f32 = 32.0;
+
+fn nav_height(pages: &[NavItem]) -> f32 {
+    NAV_HEADING_H + NAV_ROW_H * pages.len() as f32
 }
 
 fn device_row(ui: &mut Ui, row: RectF, device: &DeviceSnapshot, selected: bool, low: u8) {
@@ -668,6 +805,10 @@ pub(super) const RING_ICONS: &[(&str, &str)] = &[
     ("ring", icon::RING),
     ("folder", icon::FOLDER),
     ("off", "\u{E711}"),
+    ("apps", icon::APPS),
+    ("settings", icon::SETTINGS),
+    ("save", icon::SAVE),
+    ("edit", "\u{E70F}"),
 ];
 
 fn action_icon_name(action: &RemapAction) -> &'static str {
@@ -718,6 +859,43 @@ fn action_icon_name(action: &RemapAction) -> &'static str {
         SwitchHost { .. } => "switch",
         ToggleGameMode => "game",
         HapticTest { .. } => "mouse",
+        ToggleMicMute => "mute",
+        SwitchKeyLayer { .. } => "keyboard",
+        RingDial { dial, .. } => match dial {
+            RingDialKind::Volume => "volume",
+            RingDialKind::Brightness => "light",
+            RingDialKind::Zoom => "zoom",
+            RingDialKind::TimelineScrub => "play",
+            RingDialKind::BrushSize => "edit",
+            RingDialKind::HorizontalScroll => "forward",
+        },
+        Plugin { action } => match action.category() {
+            "Windows" => "windows",
+            "Browser" | "Quick Tools" => "globe",
+            "VS Code" => "text",
+            "Photoshop" => "edit",
+            "Premiere" | "Spotify" => "play",
+            _ => "apps",
+        },
+    }
+}
+
+/// Name of one step of a dial, which has a direction unlike the dial itself.
+fn dial_step_label(dial: RingDialKind, step: i8) -> &'static str {
+    use RingDialKind::*;
+    match (dial, step < 0) {
+        (Volume, false) => "Volume Up",
+        (Volume, true) => "Volume Down",
+        (Brightness, false) => "Brightness Up",
+        (Brightness, true) => "Brightness Down",
+        (Zoom, false) => "Zoom In",
+        (Zoom, true) => "Zoom Out",
+        (TimelineScrub, false) => "Timeline Forward",
+        (TimelineScrub, true) => "Timeline Back",
+        (BrushSize, false) => "Larger Brush",
+        (BrushSize, true) => "Smaller Brush",
+        (HorizontalScroll, false) => "Scroll Right",
+        (HorizontalScroll, true) => "Scroll Left",
     }
 }
 
@@ -737,6 +915,7 @@ fn action_label(config: &AppConfig, action: &RemapAction) -> String {
         RemapAction::SmartAction { id } => id,
         RemapAction::Passthrough => return "Built-in function".to_owned(),
         RemapAction::Disabled => return "Does nothing".to_owned(),
+        RemapAction::RingDial { dial, step } => return dial_step_label(*dial, *step).to_owned(),
         other => return other.short_label(),
     };
     let presets = crate::remap::smart_action_presets();

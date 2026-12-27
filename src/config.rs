@@ -1,8 +1,9 @@
 use crate::types::{
-    ActionsRingSlice, DeviceControlAction, DeviceSnapshot, DpiProfile, FlowConfig, GesturePreset,
-    HapticTriggerConfig, HardwareCommand, LogicalTrigger, MediaAction, OnboardMode,
-    OnboardSlotProfile, PerKeyColors, RemapAction, RgbEffectKind, SensorSettings, SmartAction,
-    SysAction, ThumbwheelMode, WheelMode,
+    ActionsRingSlice, AudioVisualizerConfig, DeviceControlAction, DeviceSnapshot, DpiProfile,
+    FlowConfig, GesturePreset, HapticTriggerConfig, HardwareCommand, KeycontrolEntry,
+    LogicalTrigger, MediaAction, OnboardMode, OnboardSlotProfile, PerKeyColors,
+    PowerPerformanceMode, RemapAction, RgbAnimation, RgbEffectKind, RingTriggerMode,
+    SensorSettings, SmartAction, SysAction, ThumbwheelMode, WheelMode,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{
@@ -33,6 +34,12 @@ pub struct GeneralSettings {
     pub cursor_glow_effects: bool,
     /// Lighting changes on one device are applied to every device with lighting.
     pub lightsync_sync_all: bool,
+    /// Tap-to-toggle, hold-and-flick, or smart both mode for the Actions Ring overlay.
+    pub ring_trigger_mode: RingTriggerMode,
+    /// Show the Actions Ring studio tab for gaming mice as well as productivity mice (never keyboards).
+    pub actions_ring_all_mice: bool,
+    /// URL or app opened by the Prompt Builder plugin action.
+    pub prompt_builder_url: String,
 }
 impl Default for GeneralSettings {
     fn default() -> Self {
@@ -47,6 +54,9 @@ impl Default for GeneralSettings {
             actions_ring_haptic: true,
             cursor_glow_effects: true,
             lightsync_sync_all: false,
+            ring_trigger_mode: RingTriggerMode::Both,
+            actions_ring_all_mice: false,
+            prompt_builder_url: "https://chatgpt.com".to_string(),
         }
     }
 }
@@ -94,6 +104,14 @@ pub struct SavedDeviceSettings {
     /// Follow other linked devices when one of them changes host.
     pub linked_easy_switch: bool,
     pub haptic_triggers: HapticTriggerConfig,
+    /// Per-key multi-layer keyboard assignments (KEYCONTROL).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub keycontrol: Vec<KeycontrolEntry>,
+    pub audio_visualizer: AudioVisualizerConfig,
+    pub custom_animation: RgbAnimation,
+    pub power_mode: Option<PowerPerformanceMode>,
+    pub inactivity_dim_secs: Option<u16>,
+    pub inactivity_sleep_secs: Option<u16>,
 }
 
 impl SavedDeviceSettings {
@@ -193,7 +211,12 @@ impl SavedDeviceSettings {
                 self.dpi_presets = Some(profile.presets());
                 self.dpi_profile = Some(profile.clone());
             }
-            SetReportRate { hz, .. } => self.report_rate_hz = Some(*hz),
+            SetReportRate { hz, .. } => {
+                self.report_rate_hz = Some(*hz);
+                // A rate chosen by hand replaces the power mode, which is a rate as well.
+                self.power_mode = None;
+            }
+            SetPowerMode { mode, .. } => self.power_mode = Some(*mode),
             SetSensorSettings { settings, .. } => self.sensor = settings.clone(),
             SetSmartShift {
                 mode,
@@ -247,6 +270,22 @@ impl SavedDeviceSettings {
                 self.lighting_brightness = Some(*brightness);
                 self.per_key_colors = colors.clone();
             }
+            SetAudioVisualizer {
+                config, brightness, ..
+            } => {
+                self.lighting_effect = Some(RgbEffectKind::AudioVisualizer);
+                self.lighting_brightness = Some(*brightness);
+                self.audio_visualizer = config.clone();
+            }
+            SetCustomAnimation {
+                animation,
+                brightness,
+                ..
+            } => {
+                self.lighting_effect = Some(RgbEffectKind::CustomAnimation);
+                self.lighting_brightness = Some(*brightness);
+                self.custom_animation = animation.clone();
+            }
             SetOnboardMode { mode, slot, .. } => {
                 self.onboard_mode = Some(*mode);
                 self.onboard_slot = Some(*slot);
@@ -275,24 +314,31 @@ impl SavedDeviceSettings {
     /// Command that brings the stored lighting back.
     pub fn lighting_command(&self, device_id: &str) -> Option<HardwareCommand> {
         let device_id = device_id.to_owned();
-        let effect = self.lighting_effect?;
-        let rgb = self.lighting_rgb?;
         let brightness = self.lighting_brightness.unwrap_or(100);
-        Some(if effect == RgbEffectKind::PerKey {
-            HardwareCommand::SetPerKeyLighting {
+        Some(match self.lighting_effect? {
+            RgbEffectKind::AudioVisualizer => HardwareCommand::SetAudioVisualizer {
+                device_id,
+                config: self.audio_visualizer.clone(),
+                brightness,
+            },
+            RgbEffectKind::CustomAnimation => HardwareCommand::SetCustomAnimation {
+                device_id,
+                animation: self.custom_animation.clone(),
+                brightness,
+            },
+            RgbEffectKind::PerKey => HardwareCommand::SetPerKeyLighting {
                 device_id,
                 colors: self.per_key_colors.clone(),
-                base_rgb: rgb,
+                base_rgb: self.lighting_rgb?,
                 brightness,
-            }
-        } else {
-            HardwareCommand::SetLighting {
+            },
+            effect => HardwareCommand::SetLighting {
                 device_id,
                 effect,
-                rgb,
+                rgb: self.lighting_rgb?,
                 brightness,
                 speed: self.lighting_speed.unwrap_or(5),
-            }
+            },
         })
     }
 
@@ -322,6 +368,7 @@ pub fn trigger_to_key(trigger: LogicalTrigger) -> String {
     match trigger {
         LogicalTrigger::HidppCid(id) => format!("cid:0x{id:04x}"),
         LogicalTrigger::GKey(n) => format!("g_key:{n}"),
+        LogicalTrigger::KeyboardKey(u) => format!("key:0x{u:02x}"),
         _ => TRIGGERS
             .iter()
             .find(|(t, _)| *t == trigger)
@@ -338,6 +385,11 @@ pub fn key_to_trigger(key: &str) -> Option<LogicalTrigger> {
     }
     if let Some(n) = key.strip_prefix("g_key:") {
         return n.parse().ok().map(LogicalTrigger::GKey);
+    }
+    if let Some(hex) = key.strip_prefix("key:0x") {
+        return u8::from_str_radix(hex, 16)
+            .ok()
+            .map(LogicalTrigger::KeyboardKey);
     }
     TRIGGERS.iter().find(|(_, k)| *k == key).map(|(t, _)| *t)
 }
@@ -360,6 +412,8 @@ pub struct AppProfileRule {
     pub bindings: Bindings,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub gshift_bindings: Bindings,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub keycontrol: Vec<KeycontrolEntry>,
     /// `None` inherits the device setting.
     pub thumbwheel_mode: Option<ThumbwheelMode>,
     pub gesture_preset: Option<GesturePreset>,
@@ -789,7 +843,23 @@ mod tests {
             brightness: 40,
             speed: 3,
         };
-        for command in [painted, breathing] {
+        let sound = HardwareCommand::SetAudioVisualizer {
+            device_id: "kb".into(),
+            config: AudioVisualizerConfig {
+                sensitivity: 150,
+                ..Default::default()
+            },
+            brightness: 60,
+        };
+        let animated = HardwareCommand::SetCustomAnimation {
+            device_id: "kb".into(),
+            animation: RgbAnimation {
+                loop_frames: false,
+                ..Default::default()
+            },
+            brightness: 50,
+        };
+        for command in [sound, painted, animated, breathing] {
             saved.record(&command);
             let restored = saved.lighting_command("kb");
             assert_eq!(format!("{restored:?}"), format!("{:?}", Some(command)));

@@ -1,3 +1,4 @@
+mod audio_viz;
 pub mod ble_gatt;
 pub mod features;
 pub mod protocol;
@@ -28,7 +29,128 @@ struct ActiveDeviceNode {
     cache: Option<FeatureCache>,
 }
 
+enum Playback {
+    Audio(audio_viz::Loopback, AudioVisualizerConfig),
+    Animation(RgbAnimation, usize),
+}
+struct Player {
+    playback: Playback,
+    due: Instant,
+    brightness: u8,
+    last_base: Option<[u8; 3]>,
+    previous: Vec<[u8; 3]>,
+    changed: Vec<u8>,
+}
+
+fn advance(animation: &RgbAnimation, index: &mut usize) -> Option<Duration> {
+    let delay = animation.frames.get(*index)?.duration_ms.max(1);
+    *index += 1;
+    if *index == animation.frames.len() {
+        if !animation.loop_frames {
+            return None;
+        }
+        *index = 0;
+    }
+    Some(Duration::from_millis(delay.into()))
+}
+
+impl Player {
+    fn tick(
+        &mut self,
+        d: &mut ActiveDeviceNode,
+        ch: &mut dyn HidppChannel,
+    ) -> Result<bool, HidppError> {
+        let cache = d.cache.as_mut().ok_or(HidppError::DeviceOffline)?;
+        let keys = d
+            .snapshot
+            .per_key_lighting
+            .as_ref()
+            .map_or(&[][..], |k| k.supported_keys.as_slice());
+        let started = Instant::now();
+        let generated;
+        let (effect, base, colors, delay) = match &mut self.playback {
+            Playback::Audio(stream, config) => {
+                stream.sample().map_err(|e| HidppError::Io(e.to_string()))?;
+                generated = stream.frame(config, keys);
+                (
+                    RgbEffectKind::AudioVisualizer,
+                    generated.0,
+                    &generated.1,
+                    Some(Duration::from_millis(50)),
+                )
+            }
+            Playback::Animation(animation, index) => {
+                let frame = animation
+                    .frames
+                    .get(*index)
+                    .ok_or_else(|| HidppError::Io("Empty animation".into()))?;
+                (
+                    RgbEffectKind::CustomAnimation,
+                    frame.base_rgb,
+                    &frame.keys,
+                    advance(animation, index),
+                )
+            }
+        };
+        let brightness = self.brightness;
+        // Claim software control once, then send just the changed LEDs. A silent
+        // stream still drains WASAPI but generates no repeated black HID frames.
+        let protocol =
+            if self.last_base.is_none() || (keys.is_empty() && self.last_base != Some(base)) {
+                Some(keyboard::set_lighting(
+                    ch,
+                    cache,
+                    RgbEffectKind::Static,
+                    base,
+                    brightness,
+                    5,
+                )?)
+            } else {
+                None
+            };
+        self.changed.clear();
+        for (index, &key) in keys.iter().enumerate() {
+            let rgb = colors.get(&key).copied().unwrap_or(base);
+            if self.previous.get(index) != Some(&rgb) {
+                self.changed.push(key);
+                if index == self.previous.len() {
+                    self.previous.push(rgb)
+                } else {
+                    self.previous[index] = rgb
+                }
+            }
+        }
+        if !self.changed.is_empty() {
+            let idx = cache
+                .get_index(0x8081)
+                .ok_or(HidppError::FeatureNotSupported(0x8081))?;
+            keyboard::write_keys(ch, cache, idx, &self.changed, colors, base, brightness)?;
+        }
+        if let Some(protocol) = protocol {
+            d.snapshot.lighting = Some(LightingState {
+                protocol,
+                effect,
+                rgb: base,
+                brightness,
+                speed: 5,
+                software_control: true,
+            });
+            if let Some(profile) = &mut d.snapshot.onboard_profiles {
+                profile.mode = OnboardMode::SoftwareControl;
+            }
+        }
+        self.last_base = Some(base);
+        if let Some(delay) = delay {
+            self.due = (started + delay).max(Instant::now() + Duration::from_millis(1));
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+}
+
 pub struct HardwareEngine {
+    players: HashMap<String, Player>,
     channels: Vec<Box<dyn HidppChannel>>,
     devices: Vec<ActiveDeviceNode>,
     receivers: HashMap<usize, pairing::ReceiverState>,
@@ -55,6 +177,7 @@ fn ping_with_wake_retry(
 impl HardwareEngine {
     pub fn new() -> Self {
         Self {
+            players: HashMap::new(),
             channels: Vec::new(),
             devices: Vec::new(),
             receivers: HashMap::new(),
@@ -79,6 +202,7 @@ impl HardwareEngine {
     }
 
     fn rediscover(&mut self) {
+        self.players.clear();
         for dev in &self.devices {
             if dev.snapshot.online || dev.snapshot.battery.is_some() {
                 self.cached_by_slot.insert(
@@ -757,7 +881,12 @@ impl HardwareEngine {
                 });
             }
         }
-        if let Some(hz) = saved.report_rate_hz {
+        if let Some(mode) = saved.power_mode {
+            let _ = self.handle_command(HardwareCommand::SetPowerMode {
+                device_id: id.clone(),
+                mode,
+            });
+        } else if let Some(hz) = saved.report_rate_hz {
             let _ = self.handle_command(HardwareCommand::SetReportRate {
                 device_id: device_id.to_string(),
                 hz,
@@ -810,20 +939,15 @@ impl HardwareEngine {
                 level: lvl,
             });
         }
-        if saved.lighting_effect == Some(RgbEffectKind::PerKey) {
+        if let Some(command) = saved.lighting_command(device_id) {
+            let _ = self.handle_command(command);
+        } else if saved.lighting_effect == Some(RgbEffectKind::PerKey) {
+            // Older profiles can store the key map without a base colour.
             let _ = self.handle_command(HardwareCommand::SetPerKeyLighting {
                 device_id: id.clone(),
                 colors: saved.per_key_colors.clone(),
-                base_rgb: saved.lighting_rgb.unwrap_or([0; 3]),
+                base_rgb: [0; 3],
                 brightness: saved.lighting_brightness.unwrap_or(100),
-            });
-        } else if let (Some(effect), Some(rgb)) = (saved.lighting_effect, saved.lighting_rgb) {
-            let _ = self.handle_command(HardwareCommand::SetLighting {
-                device_id: device_id.to_string(),
-                effect,
-                rgb,
-                brightness: saved.lighting_brightness.unwrap_or(100),
-                speed: saved.lighting_speed.unwrap_or(5),
             });
         }
         if let Some(fn_inv) = saved.fn_inverted {
@@ -1000,6 +1124,26 @@ impl HardwareEngine {
     pub fn drain_async_events(&mut self) -> Vec<DeviceEvent> {
         let mut events = std::mem::take(&mut self.pending);
         self.sample();
+        self.players.retain(|id, player| {
+            let Some(d) = self
+                .devices
+                .iter_mut()
+                .find(|d| d.snapshot.id == *id && d.snapshot.online)
+            else {
+                return false;
+            };
+            if player.due > Instant::now() {
+                return true;
+            }
+            let Some(i) = d.channel_idx else { return false };
+            match player.tick(d, &mut *self.channels[i]) {
+                Ok(keep) => keep,
+                Err(e) => {
+                    events.push(DeviceEvent::StatusBanner(e.to_string()));
+                    false
+                }
+            }
+        });
         for (i, r) in &mut self.receivers {
             if r.deadline.is_some_and(|t| t <= Instant::now()) {
                 let _ = r.command(
@@ -1211,7 +1355,71 @@ impl HardwareEngine {
         all
     }
 
+    fn play(&mut self, id: String, playback: Playback, brightness: u8) -> Result<bool, HidppError> {
+        self.players.remove(&id);
+        let d = self
+            .devices
+            .iter_mut()
+            .find(|d| d.snapshot.id == id && d.snapshot.online)
+            .ok_or(HidppError::DeviceOffline)?;
+        let i = d.channel_idx.ok_or(HidppError::DeviceOffline)?;
+        let mut player = Player {
+            playback,
+            due: Instant::now(),
+            brightness: brightness.min(100),
+            last_base: None,
+            previous: Vec::new(),
+            changed: Vec::new(),
+        };
+        if player.tick(d, &mut *self.channels[i])? {
+            self.players.insert(id, player);
+        }
+        Ok(true)
+    }
     pub fn handle_command(&mut self, cmd: HardwareCommand) -> Result<bool, HidppError> {
+        // Presets and synchronized lighting use the generic effect command.
+        if let HardwareCommand::SetLighting {
+            device_id,
+            effect,
+            brightness,
+            ..
+        } = &cmd
+        {
+            let saved = self.saved_map.get(device_id);
+            match effect {
+                RgbEffectKind::AudioVisualizer => {
+                    return self.handle_command(HardwareCommand::SetAudioVisualizer {
+                        device_id: device_id.clone(),
+                        config: saved
+                            .map(|s| s.audio_visualizer.clone())
+                            .unwrap_or_default(),
+                        brightness: *brightness,
+                    })
+                }
+                RgbEffectKind::CustomAnimation => {
+                    return self.handle_command(HardwareCommand::SetCustomAnimation {
+                        device_id: device_id.clone(),
+                        animation: saved
+                            .map(|s| s.custom_animation.clone())
+                            .unwrap_or_default(),
+                        brightness: *brightness,
+                    })
+                }
+                _ => {}
+            }
+        }
+        match &cmd {
+            HardwareCommand::SetLighting { device_id, .. }
+            | HardwareCommand::SetPerKeyLighting { device_id, .. }
+            | HardwareCommand::SetOnboardMode {
+                device_id,
+                mode: OnboardMode::OnboardMemory,
+                ..
+            } => {
+                self.players.remove(device_id);
+            }
+            _ => {}
+        }
         match cmd {
             HardwareCommand::SetDpi { device_id, dpi } => {
                 let mut profile = self
@@ -1861,6 +2069,31 @@ impl HardwareEngine {
                 self.pending.push(self.receiver_event());
                 Ok(false)
             }
+            HardwareCommand::SetAudioVisualizer {
+                device_id,
+                config,
+                brightness,
+            } => {
+                let stream =
+                    audio_viz::Loopback::start().map_err(|e| HidppError::Io(e.to_string()))?;
+                self.play(device_id, Playback::Audio(stream, config), brightness)
+            }
+            HardwareCommand::SetCustomAnimation {
+                device_id,
+                animation,
+                brightness,
+            } => self.play(device_id, Playback::Animation(animation, 0), brightness),
+            HardwareCommand::SetPowerMode { device_id, mode } => {
+                let rates = self
+                    .devices
+                    .iter()
+                    .find(|d| d.snapshot.id == device_id && d.snapshot.online)
+                    .and_then(|d| d.snapshot.report_rate.as_ref())
+                    .ok_or(HidppError::FeatureNotSupported(0x8060))?;
+                let hz = mouse::power_rate(mode, &rates.supported_hz)
+                    .ok_or_else(|| HidppError::Io("Unsupported report rate".into()))?;
+                self.handle_command(HardwareCommand::SetReportRate { device_id, hz })
+            }
         }
     }
 }
@@ -2007,6 +2240,9 @@ fn run_worker_loop<F>(
                 }
             };
 
+        let wait_step = engine.players.values().fold(wait_step, |wait, p| {
+            wait.min(p.due.saturating_duration_since(Instant::now()))
+        });
         match cmd_rx.recv_timeout(wait_step) {
             Ok(HardwareCommand::SyncSettings {
                 devices,
@@ -2372,6 +2608,138 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(4, 4), (5, 1)]
         );
+    }
+    #[test]
+    fn animation_stops_on_static_and_power_updates_the_device() {
+        let mut e = HardwareEngine::new();
+        let mock = Mock::default();
+        let log = mock.0.clone();
+        e.channels.push(Box::new(mock));
+        let mut cache = FeatureCache::new(1, (2, 0));
+        cache.insert(0x8071, 4);
+        cache.insert(0x8061, 6);
+        cache.lighting_effects = vec![vec![0, 1]];
+        e.devices.push(ActiveDeviceNode {
+            channel_idx: Some(0),
+            cache: Some(cache),
+            snapshot: DeviceSnapshot {
+                online: true,
+                id: "test".into(),
+                report_rate: Some(ReportRateState {
+                    current_hz: 500,
+                    supported_hz: vec![125, 500, 1000],
+                    extended: true,
+                }),
+                ..Default::default()
+            },
+        });
+        e.handle_command(HardwareCommand::SetCustomAnimation {
+            device_id: "test".into(),
+            animation: RgbAnimation::default(),
+            brightness: 80,
+        })
+        .unwrap();
+        assert_eq!(
+            e.devices[0].snapshot.lighting.as_ref().unwrap().effect,
+            RgbEffectKind::CustomAnimation
+        );
+        assert!(e.players.contains_key("test"));
+        e.handle_command(HardwareCommand::SetLighting {
+            device_id: "test".into(),
+            effect: RgbEffectKind::Static,
+            rgb: [1, 2, 3],
+            brightness: 40,
+            speed: 3,
+        })
+        .unwrap();
+        assert!(e.players.is_empty());
+        for (mode, hz, code) in [
+            (PowerPerformanceMode::Endurance, 125, 0),
+            (PowerPerformanceMode::Performance, 1000, 3),
+        ] {
+            e.handle_command(HardwareCommand::SetPowerMode {
+                device_id: "test".into(),
+                mode,
+            })
+            .unwrap();
+            assert_eq!(
+                e.devices[0]
+                    .snapshot
+                    .report_rate
+                    .as_ref()
+                    .unwrap()
+                    .current_hz,
+                hz
+            );
+            let packets = log.lock().unwrap();
+            let last = packets.last().unwrap();
+            assert_eq!(
+                (last.sub_id, last.function_id(), last.payload[0]),
+                (6, 2, code)
+            );
+        }
+    }
+    #[test]
+    fn repeated_frames_send_only_changed_keys() {
+        let mut e = HardwareEngine::new();
+        let mock = Mock::default();
+        let log = mock.0.clone();
+        e.channels.push(Box::new(mock));
+        let mut cache = FeatureCache::new(1, (2, 0));
+        cache.insert(0x8071, 4);
+        cache.insert(0x8081, 5);
+        cache.lighting_effects = vec![vec![1]];
+        e.devices.push(ActiveDeviceNode {
+            channel_idx: Some(0),
+            cache: Some(cache),
+            snapshot: DeviceSnapshot {
+                online: true,
+                id: "kbd".into(),
+                per_key_lighting: Some(PerKeyLightingState {
+                    supported_keys: vec![4, 5, 6, 7, 8],
+                    colors: None,
+                }),
+                ..Default::default()
+            },
+        });
+        let mut animation = RgbAnimation::default();
+        animation.frames[1] = animation.frames[0].clone();
+        let mut last = animation.frames[0].clone();
+        last.keys.insert(5, [255, 0, 0]);
+        animation.frames.push(last);
+        animation.loop_frames = false;
+        e.handle_command(HardwareCommand::SetCustomAnimation {
+            device_id: "kbd".into(),
+            animation,
+            brightness: 100,
+        })
+        .unwrap();
+        log.lock().unwrap().clear();
+        e.players.get_mut("kbd").unwrap().due = Instant::now();
+        e.drain_async_events();
+        assert!(log.lock().unwrap().is_empty());
+        e.players.get_mut("kbd").unwrap().due = Instant::now();
+        e.drain_async_events();
+        assert!(e.players.is_empty());
+        let packets = log.lock().unwrap();
+        assert_eq!(packets.len(), 2);
+        assert_eq!(&packets[0].payload[..4], &[2, 255, 0, 0]);
+        assert_eq!(packets[1].function_id(), 7);
+    }
+    #[test]
+    fn animation_schedule() {
+        let mut a = RgbAnimation::default();
+        let mut i = 0;
+        a.frames[0].duration_ms = 0;
+        assert_eq!(advance(&a, &mut i), Some(Duration::from_millis(1)));
+        assert_eq!(i, 1);
+        assert_eq!(advance(&a, &mut i), Some(Duration::from_millis(400)));
+        assert_eq!(i, 0);
+        a.loop_frames = false;
+        assert!(advance(&a, &mut i).is_some());
+        assert!(advance(&a, &mut i).is_none());
+        a.frames.clear();
+        assert!(advance(&a, &mut i).is_none());
     }
     #[test]
     fn key_frame_commits_after_all_keys() {

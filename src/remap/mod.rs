@@ -1,3 +1,4 @@
+mod audio;
 mod brightness;
 mod executor;
 mod foreground;
@@ -14,8 +15,9 @@ use crate::{
     catalog::cid_to_logical_trigger,
     config::{trigger_to_key, AppConfig, AppProfileRule},
     types::{
-        DeviceKind, DeviceSnapshot, HapticEvent, HardwareCommand, LightingState, LogicalTrigger,
-        RemapAction, SmartAction, ThumbwheelMode, ThumbwheelState,
+        DeviceKind, DeviceSnapshot, HapticEvent, HardwareCommand, KeyMod, KeycontrolLayer,
+        LightingState, LogicalTrigger, RemapAction, SmartAction, SmartActionTrigger,
+        ThumbwheelMode, ThumbwheelState,
     },
 };
 use std::{
@@ -42,6 +44,7 @@ pub enum RemapUiEvent {
         center_y: i32,
         foreground_exe: Option<String>,
     },
+    ReleaseActionsRingTrigger,
     HardwareAction(HardwareCommand),
 }
 
@@ -157,6 +160,7 @@ struct Targets {
     game_mode: Option<(String, bool)>,
     /// The mouse that clicks seen by the mouse hook come from, if only one is connected.
     only_mouse: Option<String>,
+    keyboards: Vec<String>,
     /// Devices that can change host.
     hosts: Vec<String>,
     wheels: BTreeMap<String, WheelScale>,
@@ -215,6 +219,7 @@ impl Targets {
                 let enabled = s.keyboard_features.as_ref()?.game_mode_enabled?;
                 Some((id(s), enabled))
             }),
+            keyboards: online().filter(|s| s.is_keyboard()).map(id).collect(),
             only_mouse: mice.next().filter(|_| mice.next().is_none()).map(id),
             hosts: online()
                 .filter(|s| s.host_switch.is_some())
@@ -230,6 +235,7 @@ impl Targets {
 #[derive(Default)]
 struct State {
     config: AppConfig,
+    layer2: bool,
     exe: Option<String>,
     /// Profile chosen by a smart action. It applies until another program comes to the front.
     forced_profile: Option<String>,
@@ -244,6 +250,7 @@ struct State {
 
 #[derive(Debug, PartialEq)]
 enum Output {
+    ReleaseRing,
     Action(RemapAction),
     Mouse(LogicalTrigger, bool),
     SmartDown(Source, String),
@@ -263,6 +270,90 @@ impl State {
             .or_else(|| self.config.matching_app_profile(self.exe.as_deref()?))
     }
 
+    fn watches_focus(&self) -> bool {
+        if !self.config.general.enable_remapping {
+            return self.config.general.enable_per_app_profiles;
+        }
+        self.config.general.enable_per_app_profiles
+            || self
+                .config
+                .smart_actions
+                .iter()
+                .any(|a| matches!(a.trigger, SmartActionTrigger::OnAppFocus { .. }))
+    }
+    fn focus_actions(&self, exe: &str) -> Vec<SmartAction> {
+        if !self.config.general.enable_remapping
+            || exe.is_empty()
+            || self
+                .exe
+                .as_ref()
+                .is_some_and(|old| old.eq_ignore_ascii_case(exe))
+        {
+            return Vec::new();
+        }
+        self.config.smart_actions.iter().filter(|a|{
+ matches!(&a.trigger, SmartActionTrigger::OnAppFocus {exe:name} if name.eq_ignore_ascii_case(exe))
+ }).cloned().collect()
+    }
+    // A low-level hook has no device identifier. Prefer the active profile, then
+    // use connected keyboards in snapshot order for each applicable layer.
+    fn entries(&self) -> impl Iterator<Item = &crate::types::KeycontrolEntry> {
+        self.profile()
+            .into_iter()
+            .flat_map(|p| &p.keycontrol)
+            .chain(
+                self.targets
+                    .keyboards
+                    .iter()
+                    .filter_map(|id| self.config.devices.get(id))
+                    .flat_map(|d| &d.keycontrol),
+            )
+    }
+    fn needs_keyboard(&self) -> bool {
+        if !self.config.general.enable_remapping {
+            return false;
+        }
+        self.entries().next().is_some()
+            || self
+                .config
+                .smart_actions
+                .iter()
+                .any(|a| matches!(a.trigger, SmartActionTrigger::Hotkey { .. }))
+    }
+    fn key_binding(&self, usage: u8, vk: u16, mods: &[KeyMod]) -> Option<RemapAction> {
+        if !self.config.general.enable_remapping {
+            return None;
+        }
+        for action in &self.config.smart_actions {
+            let SmartActionTrigger::Hotkey { modifiers, key } = &action.trigger else {
+                continue;
+            };
+            if modifiers.len() == mods.len()
+                && mods.iter().all(|m| modifiers.contains(m))
+                && executor::parse_key(key).is_some_and(|k| k.0 == vk)
+            {
+                return Some(RemapAction::SmartAction {
+                    id: action.id.clone(),
+                });
+            }
+        }
+        use KeycontrolLayer::*;
+        [
+            (!self.gshift.is_empty(), GShift),
+            (mods.contains(&KeyMod::Ctrl), CtrlMod),
+            (mods.contains(&KeyMod::Alt), AltMod),
+            (mods.contains(&KeyMod::Shift), ShiftMod),
+            (self.layer2, Layer2),
+            (true, Base),
+        ]
+        .into_iter()
+        .filter(|(active, _)| *active)
+        .find_map(|(_, layer)| {
+            self.entries()
+                .find(|e| e.usage == usage && e.layer == layer)
+                .map(|e| e.action.clone())
+        })
+    }
     fn binding(&self, device: &str, trigger: LogicalTrigger) -> Option<RemapAction> {
         let device = match device {
             "" => self.targets.only_mouse.as_deref(),
@@ -308,6 +399,7 @@ impl State {
                 RemapAction::DpiShiftHold => (self.dpi_shift.remove(&source)
                     && self.dpi_shift.is_empty())
                 .then_some(Output::DpiShift(false)),
+                RemapAction::OpenActionsRing => Some(Output::ReleaseRing),
                 RemapAction::SmartAction { .. } => Some(Output::SmartUp(source)),
                 _ => None,
             },
@@ -327,6 +419,7 @@ impl State {
     fn reset(&mut self) -> Vec<Output> {
         let mut outputs = self.abandon(self.hid.keys().cloned().collect());
         // Controls seen by the mouse hook are tracked on its own thread.
+        self.layer2 = false;
         self.gshift.clear();
         if !std::mem::take(&mut self.dpi_shift).is_empty() {
             outputs.push(Output::DpiShift(false));
@@ -439,6 +532,7 @@ impl State {
 }
 
 struct Shared {
+    hook_thread: std::sync::OnceLock<u32>,
     state: Mutex<State>,
     runs: smart::Runs,
     callback: Box<dyn Fn(RemapUiEvent) + Send + Sync>,
@@ -457,6 +551,7 @@ impl Shared {
 /// Must be called without holding the state lock.
 fn dispatch(shared: &Arc<Shared>, output: Output) {
     match output {
+        Output::ReleaseRing => (shared.callback)(RemapUiEvent::ReleaseActionsRingTrigger),
         Output::Action(action) => executor::execute(shared, &action),
         Output::Repeat(action, times) => {
             for _ in 0..times {
@@ -493,6 +588,7 @@ impl RemapEngine {
         F: Fn(RemapUiEvent) + Send + Sync + 'static,
     {
         let shared = Arc::new(Shared {
+            hook_thread: Default::default(),
             state: Mutex::new(State {
                 config: initial_config,
                 ..Default::default()
@@ -527,7 +623,25 @@ impl RemapEngine {
         self.shared.state.lock().unwrap().exe.clone()
     }
     pub fn update_snapshots(&self, snapshots: &[DeviceSnapshot]) {
-        self.update(|state| state.set_devices(snapshots))
+        let changed = self
+            .shared
+            .state
+            .lock()
+            .unwrap()
+            .targets
+            .keyboards
+            .iter()
+            .map(String::as_str)
+            .ne(snapshots
+                .iter()
+                .filter(|s| s.online && s.is_keyboard())
+                .map(|s| s.id.as_str()));
+        self.update(|state| state.set_devices(snapshots));
+        if changed {
+            if let Some(worker) = &self.worker {
+                worker.refresh();
+            }
+        }
     }
     pub fn execute_action(&self, action: &RemapAction) {
         executor::execute(&self.shared, action)
@@ -634,6 +748,114 @@ mod tests {
         }
         engine.shutdown();
         engine.shutdown();
+    }
+    #[test]
+    fn keyboard_layers_and_focus() {
+        use crate::types::{KeycontrolEntry, KeycontrolLayer::*};
+        let mut state = State::default();
+        state
+            .config
+            .devices
+            .entry("kbd".into())
+            .or_default()
+            .keycontrol = [Base, Layer2, ShiftMod, AltMod, CtrlMod, GShift]
+            .into_iter()
+            .map(|layer| KeycontrolEntry {
+                usage: 4,
+                layer,
+                action: RemapAction::TextMacro {
+                    text: layer.label().into(),
+                },
+            })
+            .collect();
+        assert!(!state.needs_keyboard());
+        state.targets.keyboards.push("kbd".into());
+        assert!(state.needs_keyboard());
+        let check = |s: &State, mods: &[KeyMod], layer: KeycontrolLayer| {
+            assert_eq!(
+                s.key_binding(4, 65, mods),
+                Some(RemapAction::TextMacro {
+                    text: layer.label().into()
+                })
+            )
+        };
+        check(&state, &[], Base);
+        state.layer2 = true;
+        check(&state, &[], Layer2);
+        check(&state, &[KeyMod::Shift], ShiftMod);
+        check(&state, &[KeyMod::Alt], AltMod);
+        check(&state, &[KeyMod::Ctrl, KeyMod::Shift], CtrlMod);
+        state
+            .gshift
+            .insert((String::new(), LogicalTrigger::MouseMiddle));
+        check(&state, &[KeyMod::Alt], GShift);
+        state.config.smart_actions.push(SmartAction {
+            trigger: SmartActionTrigger::OnAppFocus {
+                exe: "code.exe".into(),
+            },
+            ..Default::default()
+        });
+        assert_eq!(state.focus_actions("CODE.EXE").len(), 1);
+        state.exe = Some("code.exe".into());
+        assert!(state.focus_actions("CODE.EXE").is_empty());
+        assert!(state.focus_actions("other.exe").is_empty());
+    }
+    #[test]
+    fn profile_and_hotkey_activation() {
+        use crate::types::{KeycontrolEntry, KeycontrolLayer};
+        let mut s = State::default();
+        s.config.general.enable_per_app_profiles = true;
+        s.config.app_profiles = vec![AppProfileRule {
+            enabled: true,
+            executables: vec!["calc.exe".into()],
+            keycontrol: vec![KeycontrolEntry {
+                usage: 4,
+                layer: KeycontrolLayer::Base,
+                action: RemapAction::Passthrough,
+            }],
+            ..Default::default()
+        }];
+        assert!(!s.needs_keyboard());
+        s.exe = Some("calc.exe".into());
+        assert!(s.needs_keyboard());
+        s.targets.keyboards.push("kbd".into());
+        s.config.devices.entry("kbd".into()).or_default().keycontrol = vec![
+            KeycontrolEntry {
+                usage: 4,
+                layer: KeycontrolLayer::Base,
+                action: COPY,
+            },
+            KeycontrolEntry {
+                usage: 4,
+                layer: KeycontrolLayer::Layer2,
+                action: RemapAction::Disabled,
+            },
+        ];
+        assert_eq!(s.key_binding(4, 65, &[]), Some(RemapAction::Passthrough));
+        s.layer2 = true;
+        assert_eq!(s.key_binding(4, 65, &[]), Some(RemapAction::Disabled));
+        s.exe = None;
+        s.targets.keyboards.clear();
+        assert!(!s.needs_keyboard());
+        s.config.smart_actions.push(SmartAction {
+            id: "hotkey".into(),
+            trigger: SmartActionTrigger::Hotkey {
+                modifiers: vec![KeyMod::Ctrl],
+                key: "A".into(),
+            },
+            ..Default::default()
+        });
+        assert!(s.needs_keyboard());
+        assert_eq!(
+            s.key_binding(4, 65, &[KeyMod::Ctrl]),
+            Some(RemapAction::SmartAction {
+                id: "hotkey".into()
+            })
+        );
+        assert_eq!(s.key_binding(4, 65, &[KeyMod::Ctrl, KeyMod::Shift]), None);
+        s.config.general.enable_remapping = false;
+        assert!(!s.needs_keyboard());
+        assert_eq!(s.key_binding(4, 65, &[KeyMod::Ctrl]), None);
     }
     #[test]
     fn thresholds_and_axes() {
@@ -788,6 +1010,7 @@ mod tests {
             s.hid_event("mouse", &[0x1a0], None),
             [Output::Action(RemapAction::OpenActionsRing)]
         );
+        assert_eq!(s.hid_event("mouse", &[], None), [Output::ReleaseRing]);
         // Losing the keyboard ends the shift.
         s.set_devices(&[online("mouse", DeviceKind::Mouse)]);
         assert_eq!(back(&mut s), normal);

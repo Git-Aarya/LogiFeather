@@ -110,7 +110,7 @@ impl Studio {
     }
 
     /// Menu of the programs that are running now.
-    fn running_menu(&mut self, ui: &mut Ui, id: Id, rect: RectF) -> Option<String> {
+    pub(super) fn running_menu(&mut self, ui: &mut Ui, id: Id, rect: RectF) -> Option<String> {
         let mut listed = None;
         let choice = ui.select(id, rect, "Running program", None, || {
             let programs = running_programs();
@@ -192,17 +192,28 @@ impl Studio {
             self.edit_profile(|p| p.enabled = !p.enabled);
         }
         let row = card.row(40.0);
-        let buttons = RectF::xywh(row.left, row.top + 6.0, 132.0, 30.0);
-        if ui.button(buttons, "Edit assignments", Style::Normal) {
-            self.open(Page::Assignments);
-            self.scope = Scope::Profile(index);
+        let mut left = row.left;
+        let links = [
+            (Page::Assignments, "Edit assignments", 132.0),
+            (Page::Ring, "Edit Actions Ring", 126.0),
+        ];
+        for (page, title, width) in links {
+            // Not every device has these pages, so the link may lead to another one.
+            let Some(device) = self.device_with(page) else {
+                continue;
+            };
+            let link = RectF::xywh(left, row.top + 6.0, width, 30.0);
+            left = link.right + 8.0;
+            if ui.button(link, title, Style::Normal) {
+                self.select_device(&device);
+                self.open(page);
+                match page {
+                    Page::Ring => self.ring_scope = Some(index),
+                    _ => self.scope = Scope::Profile(index),
+                }
+            }
         }
-        let ring = RectF::xywh(buttons.right + 8.0, buttons.top, 126.0, 30.0);
-        if ui.button(ring, "Edit Actions Ring", Style::Normal) {
-            self.open(Page::Ring);
-            self.ring_scope = Some(index);
-        }
-        let delete = RectF::xywh(row.right - 118.0, buttons.top, 118.0, 30.0);
+        let delete = RectF::xywh(row.right - 118.0, row.top + 6.0, 118.0, 30.0);
         if ui.confirm_button(Id("profile-delete", index), delete, "Delete profile") {
             self.edit(move |config| {
                 if index < config.app_profiles.len() {

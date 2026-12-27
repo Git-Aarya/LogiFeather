@@ -364,12 +364,20 @@ pub fn silhouette(
         DeviceKind::Trackball => Trackball,
         DeviceKind::Mouse if n.contains("305") || n.contains("304") => CompactMouse,
         DeviceKind::Mouse
-            if n.starts_with('g') || n.contains("superlight") || n.contains("502") =>
+            if n.starts_with('g')
+                || n.contains("g pro")
+                || n.contains("pro wireless")
+                || n.contains("superlight")
+                || n.contains("502") =>
         {
             GamingMouse
         }
         DeviceKind::Mouse => ErgoMouse,
-        DeviceKind::Keyboard if n.contains("mini") || n.contains("60") => CompactKeyboard,
+        DeviceKind::Keyboard
+            if n.contains("mini") || n.contains("pro x 60") || n.contains("60%") =>
+        {
+            CompactKeyboard
+        }
         DeviceKind::Keyboard if n.contains("tkl") || n.contains("515") || n.contains("g pro") => {
             TklKeyboard
         }
@@ -397,7 +405,7 @@ pub fn silhouette(
             add(0xc4, 0.60, 0.36);
             add(0xc3, 0.11, 0.75);
         }
-        if mx && n.contains('4') {
+        if mx && n.contains("master 4") {
             add(0x1a0, 0.23, 0.67);
             add(0xd7, 0.10, 0.30);
         }
@@ -406,6 +414,7 @@ pub fn silhouette(
         }
     }
     if kind == DeviceKind::Keyboard
+        && shape != CompactKeyboard
         && (n.contains("515") || n.contains("g pro") || n.contains("915"))
     {
         let width = if shape == FullKeyboard { 0.042 } else { 0.055 };
@@ -486,6 +495,28 @@ mod tests {
                 .hotspots
                 .iter()
                 .all(|h| (0.0..=1.0).contains(&h.x) && (0.0..=1.0).contains(&h.y)));
+        }
+    }
+    #[test]
+    fn silhouettes_match_layouts() {
+        use crate::types::{DeviceKind::*, SilhouetteKind::*};
+        for (kind, name, expected) in [
+            (Keyboard, "G Pro X 60", CompactKeyboard),
+            (Keyboard, "G515 LIGHTSPEED TKL", TklKeyboard),
+            (Keyboard, "G Pro Mechanical Keyboard", TklKeyboard),
+            (Mouse, "MX Master 3", ErgoMouse),
+            (Mouse, "MX Master 3S", ErgoMouse),
+            (Mouse, "MX Master 4", ErgoMouse),
+            (Mouse, "G305", CompactMouse),
+            (Mouse, "G502", GamingMouse),
+            (Mouse, "Logitech G Pro Wireless", GamingMouse),
+            (Mouse, "PRO X SUPERLIGHT", GamingMouse),
+        ] {
+            let diagram = silhouette(kind, name, &[]);
+            assert_eq!(diagram.kind, expected, "{name}");
+            if expected == CompactKeyboard {
+                assert!(diagram.hotspots.is_empty());
+            }
         }
     }
     #[test]

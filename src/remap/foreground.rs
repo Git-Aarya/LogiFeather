@@ -30,27 +30,29 @@ fn basename() -> Option<String> {
     }
 }
 
-pub(super) fn refresh(shared: &Shared, force: bool) {
-    let enabled = shared
-        .state
-        .lock()
-        .unwrap()
-        .config
-        .general
-        .enable_per_app_profiles;
+pub(super) fn refresh(shared: &std::sync::Arc<Shared>, force: bool) {
+    let enabled = shared.state.lock().unwrap().watches_focus();
     let exe = if enabled { basename() } else { None };
-    let event = {
+    let (event, actions) = {
         let mut s = shared.state.lock().unwrap();
-        if !force && s.exe == exe {
+        if !force && (s.exe == exe || exe.is_none()) {
             return;
         }
+        let actions = if force {
+            Vec::new()
+        } else {
+            s.focus_actions(exe.as_deref().unwrap_or_default())
+        };
         if s.exe != exe {
             s.exe = exe;
             s.forced_profile = None;
         }
-        current(&s)
+        (current(&s), actions)
     };
     (shared.callback)(event);
+    for action in actions {
+        super::smart::start(shared, None, action)
+    }
 }
 
 fn current(state: &State) -> RemapUiEvent {
@@ -72,5 +74,6 @@ pub(super) fn toggle_forced_profile(shared: &Shared, name: &str) {
         };
         current(&s)
     };
+    super::hook::profile_changed(shared);
     (shared.callback)(event);
 }

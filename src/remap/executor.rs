@@ -1,8 +1,8 @@
 use super::{brightness, cursor, foreground, smart, RemapUiEvent, Shared, SYNTHETIC_EXTRA_INFO};
 use crate::types::{
     DeviceControlAction, HapticEvent, HapticTriggerConfig, HardwareCommand, KeyMod, LogicalTrigger,
-    MacroStep, MediaAction, MouseButtonKind, RemapAction, RgbEffectKind, SmartActionStep,
-    SysAction, ThumbwheelMode,
+    MacroStep, MediaAction, MouseButtonKind, PluginAction, RemapAction, RgbEffectKind,
+    RingDialKind, SmartActionStep, SysAction, ThumbwheelMode,
 };
 use std::sync::Arc;
 use windows::{
@@ -581,6 +581,84 @@ pub(super) fn effect(shared: &Arc<Shared>, step: &SmartActionStep) {
     }
 }
 
+fn plugin_keys(action: PluginAction) -> &'static [VIRTUAL_KEY] {
+    use PluginAction::*;
+    match action {
+        Dictation => &[VK_LWIN, VK_H],
+        WindowsSettings => &[VK_LWIN, VK_I],
+        NewVirtualDesktop => &[VK_CONTROL, VK_LWIN, VK_D],
+        CloseVirtualDesktop => &[VK_CONTROL, VK_LWIN, VK_F4],
+        FileExplorer => &[VK_LWIN, VK_E],
+        NotificationCenter => &[VK_LWIN, VK_N],
+        BrowserNewTab => &[VK_CONTROL, VK_T],
+        BrowserReopenTab => &[VK_CONTROL, VK_SHIFT, VK_T],
+        BrowserIncognito => &[VK_CONTROL, VK_SHIFT, VK_N],
+        BrowserFind => &[VK_CONTROL, VK_F],
+        BrowserDevTools => &[VK_F12],
+        BrowserBookmark => &[VK_CONTROL, VK_D],
+        BrowserReload => &[VK_CONTROL, VK_R],
+        BrowserZoomReset => &[VK_CONTROL, VK_0],
+        VscodeCommandPalette => &[VK_CONTROL, VK_SHIFT, VK_P],
+        VscodeQuickOpen => &[VK_CONTROL, VK_P],
+        VscodeToggleTerminal => &[VK_CONTROL, VK_OEM_3],
+        VscodeFormatDoc => &[VK_SHIFT, VK_MENU, VK_F],
+        VscodeFindInFiles => &[VK_CONTROL, VK_SHIFT, VK_F],
+        VscodeToggleSidebar => &[VK_CONTROL, VK_B],
+        VscodeSplitEditor => &[VK_CONTROL, VK_OEM_5],
+        VscodeCommentLine => &[VK_CONTROL, VK_OEM_2],
+        VscodeGoToDef => &[VK_F12],
+        PhotoshopBrushUp => &[VK_OEM_6],
+        PhotoshopBrushDown => &[VK_OEM_4],
+        PhotoshopNewLayer => &[VK_CONTROL, VK_SHIFT, VK_N],
+        PhotoshopMergeVisible => &[VK_CONTROL, VK_SHIFT, VK_MENU, VK_E],
+        PhotoshopZoomFit => &[VK_CONTROL, VK_0],
+        PhotoshopDeselect => &[VK_CONTROL, VK_D],
+        PhotoshopCrop => &[VK_C],
+        PhotoshopExport => &[VK_CONTROL, VK_SHIFT, VK_MENU, VK_W],
+        PremiereRazor => &[VK_C],
+        PremiereRippleDelete => &[VK_SHIFT, VK_DELETE],
+        PremiereAddMarker => &[VK_M],
+        PremiereFrameBack => &[VK_LEFT],
+        PremiereFrameForward => &[VK_RIGHT],
+        ZoomToggleMute => &[VK_MENU, VK_A],
+        ZoomToggleVideo => &[VK_MENU, VK_V],
+        ZoomShareScreen => &[VK_MENU, VK_S],
+        ZoomRaiseHand => &[VK_MENU, VK_Y],
+        TeamsToggleMute => &[VK_CONTROL, VK_SHIFT, VK_M],
+        TeamsToggleVideo => &[VK_CONTROL, VK_SHIFT, VK_O],
+        DiscordToggleMute => &[VK_CONTROL, VK_SHIFT, VK_M],
+        DiscordToggleDeafen => &[VK_CONTROL, VK_SHIFT, VK_D],
+        ExcelAutoSum => &[VK_MENU, VK_OEM_PLUS],
+        ExcelFilterToggle => &[VK_CONTROL, VK_SHIFT, VK_L],
+        ExcelInsertRow => &[VK_CONTROL, VK_SHIFT, VK_OEM_PLUS],
+        PptStartSlideShow => &[VK_F5],
+        PptNextSlide => &[VK_RIGHT],
+        PptPrevSlide => &[VK_LEFT],
+        SpotifyLike => &[VK_MENU, VK_SHIFT, VK_B],
+        SpotifyShuffle => &[VK_CONTROL, VK_S],
+        SpotifyRepeat => &[VK_CONTROL, VK_R],
+
+        ToggleMicMute | Calculator | PromptBuilder => &[],
+    }
+}
+
+fn dial_inputs(dial: RingDialKind, steps: i32) -> Vec<INPUT> {
+    use RingDialKind::*;
+    let mode = match dial {
+        Volume => ThumbwheelMode::Volume,
+        Brightness => ThumbwheelMode::Brightness,
+        Zoom => ThumbwheelMode::Zoom,
+        BrushSize => ThumbwheelMode::BrushSize,
+        HorizontalScroll => ThumbwheelMode::HorizontalScroll,
+        TimelineScrub => {
+            return (0..steps.unsigned_abs())
+                .flat_map(|_| chord_inputs(&[if steps > 0 { VK_RIGHT } else { VK_LEFT }]))
+                .collect()
+        }
+    };
+    thumbwheel_inputs(mode, steps)
+}
+
 /// Runs an action from start to finish, as if its control had been tapped.
 pub(super) fn execute(shared: &Arc<Shared>, action: &RemapAction) {
     use RemapAction::*;
@@ -628,6 +706,39 @@ pub(super) fn execute(shared: &Arc<Shared>, action: &RemapAction) {
                 foreground_exe,
             })
         }
+        Plugin {
+            action: PluginAction::ToggleMicMute,
+        }
+        | ToggleMicMute => {
+            let _ = super::audio::toggle_default_mic_mute();
+        }
+        Plugin {
+            action: PluginAction::Calculator,
+        } => launch("calc.exe", &[]),
+        Plugin {
+            action: PluginAction::PromptBuilder,
+        } => {
+            let url = shared
+                .state
+                .lock()
+                .unwrap()
+                .config
+                .general
+                .prompt_builder_url
+                .clone();
+            open_url(&url);
+        }
+        Plugin { action } => send(&chord_inputs(plugin_keys(*action))),
+        SwitchKeyLayer { layer } => shared.state.lock().unwrap().layer2 = *layer == 1,
+        RingDial { dial, step } if *step != 0 => {
+            let steps = i32::from(*step);
+            if *dial == RingDialKind::Brightness {
+                thumbwheel(ThumbwheelMode::Brightness, steps)
+            } else {
+                send(&dial_inputs(*dial, steps))
+            }
+        }
+        RingDial { .. } => {}
     }
 }
 
@@ -671,6 +782,33 @@ mod tests {
                 (VK_SHIFT, true)
             ]
         );
+    }
+    #[test]
+    fn plugin_chords_and_dials() {
+        use PluginAction::*;
+        assert_eq!(plugin_keys(VscodeToggleTerminal), &[VK_CONTROL, VK_OEM_3]);
+        assert_eq!(
+            plugin_keys(PhotoshopExport),
+            &[VK_CONTROL, VK_SHIFT, VK_MENU, VK_W]
+        );
+        assert_eq!(plugin_keys(TeamsToggleMute), plugin_keys(DiscordToggleMute));
+        assert!(plugin_keys(ToggleMicMute).is_empty());
+        unsafe {
+            let events = dial_inputs(RingDialKind::TimelineScrub, -2);
+            assert_eq!(events.len(), 4);
+            assert_eq!(events[0].Anonymous.ki.wVk, VK_LEFT);
+            assert_eq!(
+                dial_inputs(RingDialKind::HorizontalScroll, -2)[0]
+                    .Anonymous
+                    .mi
+                    .mouseData as i32,
+                -240
+            );
+            assert_eq!(
+                dial_inputs(RingDialKind::Zoom, 2)[1].Anonymous.mi.mouseData,
+                240
+            );
+        }
     }
     #[test]
     fn key_names() {

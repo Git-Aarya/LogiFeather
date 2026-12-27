@@ -1,14 +1,17 @@
-//! Smart actions: named lists of steps, recorded or put together by hand.
+//! Smart actions: named lists of steps, recorded or put together by hand, and what starts them.
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-use super::picker::{chord_text, join_args, split_args, system_actions, MEDIA};
+use super::haptics::WAVEFORMS;
+use super::picker::{
+    chord_text, join_args, split_args, system_actions, toggle_modifier, MEDIA, MODIFIERS,
+};
 use super::*;
 use crate::remap::smart_action_presets;
 use crate::types::{
     HapticWaveform, MacroRepeatMode, MouseButtonKind, PressKind, RgbEffectKind, SmartAction,
-    SmartActionStep,
+    SmartActionStep, SmartActionTrigger,
 };
 use crate::ui::window::WM_DECK_RECORDED;
 
@@ -118,6 +121,150 @@ fn new_steps(config: &AppConfig) -> Vec<SmartActionStep> {
     steps
 }
 
+/// Starting points for new actions. Unlike presets, these are always copied before use.
+fn templates() -> Vec<SmartAction> {
+    use SmartActionStep::*;
+    let keys = |modifiers: &[KeyMod], key: &str| KeyChord {
+        modifiers: modifiers.to_vec(),
+        key: key.into(),
+    };
+    let light = |effect, rgb, brightness| LightingPreset {
+        effect,
+        rgb,
+        brightness,
+    };
+    let launch = |program: &str| LaunchApp {
+        program: program.into(),
+        args: Vec::new(),
+    };
+    let new = |name: &str, category: &str, steps| SmartAction {
+        name: name.into(),
+        category: category.into(),
+        steps,
+        ..Default::default()
+    };
+    let hotkey = |key: &str| SmartActionTrigger::Hotkey {
+        modifiers: vec![KeyMod::Ctrl, KeyMod::Alt],
+        key: key.into(),
+    };
+    let focus = |exe: &str| SmartActionTrigger::OnAppFocus { exe: exe.into() };
+    let mute = || keys(&[KeyMod::Win, KeyMod::Alt], "K");
+    let more = [
+        new(
+            "Search the Selection",
+            "Browsing",
+            vec![
+                keys(&[KeyMod::Ctrl], "C"),
+                DelayMs { ms: 120 },
+                keys(&[KeyMod::Ctrl], "T"),
+                DelayMs { ms: 250 },
+                keys(&[KeyMod::Ctrl], "V"),
+                keys(&[], "Enter"),
+            ],
+        ),
+        new(
+            "Duplicate Tab",
+            "Browsing",
+            vec![
+                keys(&[KeyMod::Ctrl], "L"),
+                DelayMs { ms: 80 },
+                keys(&[KeyMod::Alt], "Enter"),
+            ],
+        ),
+        new(
+            "Format and Save",
+            "Development",
+            vec![
+                keys(&[KeyMod::Shift, KeyMod::Alt], "F"),
+                DelayMs { ms: 300 },
+                keys(&[KeyMod::Ctrl], "S"),
+            ],
+        ),
+        new(
+            "Insert Signature",
+            "Editing",
+            vec![TextPaste {
+                text: "Kind regards,".into(),
+            }],
+        ),
+        new(
+            "Browser on a New Desktop",
+            "Windows",
+            vec![
+                keys(&[KeyMod::Ctrl, KeyMod::Win], "D"),
+                DelayMs { ms: 400 },
+                launch("msedge.exe"),
+            ],
+        ),
+        SmartAction {
+            trigger: hotkey("N"),
+            ..new("Quick Note", "Productivity", vec![launch("notepad.exe")])
+        },
+        SmartAction {
+            trigger: hotkey("L"),
+            ..new(
+                "Step Away",
+                "Productivity",
+                vec![
+                    Media {
+                        action: MediaAction::Stop,
+                    },
+                    System {
+                        action: SysAction::LockWorkstation,
+                    },
+                ],
+            )
+        },
+        SmartAction {
+            trigger: focus("Spotify.exe"),
+            ..new(
+                "Music Lights",
+                "Lighting",
+                vec![light(RgbEffectKind::Breathing, [0x34, 0xC7, 0x59], 80)],
+            )
+        },
+        SmartAction {
+            trigger: focus("POWERPNT.EXE"),
+            ..new(
+                "Presentation Lights",
+                "Lighting",
+                vec![light(RgbEffectKind::Static, [0xFF, 0xFF, 0xFF], 20)],
+            )
+        },
+        SmartAction {
+            repeat_mode: MacroRepeatMode::Sequence,
+            on_release_steps: vec![mute()],
+            ..new("Unmute While Held", "Meetings", vec![mute()])
+        },
+        SmartAction {
+            repeat_mode: MacroRepeatMode::Toggle,
+            ..new(
+                "Reading Scroll",
+                "Browsing",
+                vec![MouseScroll { dx: 0, dy: -1 }, DelayMs { ms: 900 }],
+            )
+        },
+    ];
+    smart_action_presets().into_iter().chain(more).collect()
+}
+
+/// Second line of an action in the list.
+fn start_label(action: &SmartAction) -> String {
+    match &action.trigger {
+        SmartActionTrigger::Manual => action.repeat_mode.label().to_owned(),
+        SmartActionTrigger::OnAppFocus { exe } if exe.is_empty() => "No program yet".to_owned(),
+        SmartActionTrigger::OnAppFocus { exe } => format!("With {exe}"),
+        SmartActionTrigger::Hotkey { key, .. } if key.is_empty() => "No shortcut yet".to_owned(),
+        SmartActionTrigger::Hotkey { modifiers, key } => chord_text(modifiers, key),
+    }
+}
+
+/// Whether a shortcut takes a key away that is needed for typing.
+fn blocks_typing(modifiers: &[KeyMod], key: &str) -> bool {
+    let is_function_key = key.starts_with('F') && key.len() > 1;
+    !key.is_empty() && !is_function_key && modifiers.iter().all(|m| *m == KeyMod::Shift)
+}
+
 /// An ID that no smart action uses yet.
 fn free_id(config: &AppConfig) -> String {
     let taken = |id: &String| config.smart_action(id).is_some();
@@ -182,6 +329,18 @@ impl Studio {
         });
     }
 
+    pub(super) fn set_trigger_program(&mut self, id: &str, exe: String) {
+        self.edit_action(id, move |a| {
+            a.trigger = SmartActionTrigger::OnAppFocus { exe };
+        });
+    }
+
+    pub(super) fn set_hotkey(&mut self, id: &str, modifiers: Vec<KeyMod>, key: String) {
+        self.edit_action(id, move |a| {
+            a.trigger = SmartActionTrigger::Hotkey { modifiers, key };
+        });
+    }
+
     fn start_recording(&mut self, id: &str, on_release: bool) {
         let hwnd = self.hwnd;
         if hwnd == 0 {
@@ -226,7 +385,7 @@ impl Studio {
         let mut list = ui.card(Id("smart-list", 0), x, y, LIST_W, "Your actions");
         for item in &config.smart_actions {
             let active = Some(&item.id) == selected.as_ref();
-            if list_row(ui, &mut list, &item.name, item.repeat_mode.label(), active) {
+            if list_row(ui, &mut list, &item.name, &start_label(item), active) {
                 self.stop_recording();
                 self.capture = None;
                 self.smart_id = Some(item.id.clone());
@@ -245,11 +404,10 @@ impl Studio {
         }
         let row = list.row(40.0);
         let menu = RectF::new(row.left, row.top + 8.0, row.right, row.bottom);
-        let presets = smart_action_presets();
-        let names = || presets.iter().map(|p| p.name.clone()).collect();
+        let names = || templates().into_iter().map(|t| t.name).collect();
         if let Some(i) = ui.select(Id("smart-preset", 0), menu, "From a template", None, names) {
             self.stop_recording();
-            self.add_action(presets[i].clone());
+            self.add_action(templates().swap_remove(i));
         }
         let list_bottom = ui.end_card(list);
 
@@ -324,7 +482,100 @@ impl Studio {
             self.edit(move |c| c.smart_actions.retain(|a| a.id != id));
         }
         let y = ui.end_card(card);
+        let y = self.start_card(ui, action, index, (x, y, w));
         self.steps_card(ui, config, action, (x, y, w))
+    }
+
+    fn start_card(
+        &mut self,
+        ui: &mut Ui,
+        action: &SmartAction,
+        index: usize,
+        (x, y, w): At,
+    ) -> f32 {
+        use SmartActionTrigger::*;
+        let mut card = ui.card(Id("smart-trigger", 0), x, y, w, "Start");
+        let row = card.row(34.0);
+        let options = [
+            ("Manual", action.trigger == Manual),
+            ("On App Focus", matches!(action.trigger, OnAppFocus { .. })),
+            ("Global Hotkey", matches!(action.trigger, Hotkey { .. })),
+        ];
+        let chosen = ui.segmented(row, &options);
+        if let Some(i) = chosen.filter(|i| !options[*i].1) {
+            self.capture = None;
+            let trigger = match i {
+                0 => Manual,
+                1 => OnAppFocus { exe: String::new() },
+                _ => Hotkey {
+                    modifiers: Vec::new(),
+                    key: String::new(),
+                },
+            };
+            self.edit_action(&action.id, move |a| a.trigger = trigger);
+        }
+        card.y += 8.0;
+        match &action.trigger {
+            Manual => {
+                let text = "Runs from the button, key or ring bubble that it is assigned to.";
+                ui.note(&mut card, text);
+            }
+            OnAppFocus { exe } => {
+                let text = "Runs whenever a window of the program comes to the front, also when it \
+                            has just started.";
+                ui.note(&mut card, text);
+                let id = Id("trigger-program", index);
+                if let Some(typed) = ui.field_row(&mut card, id, "Program", exe, "Spotify.exe") {
+                    self.set_trigger_program(&action.id, typed.trim().to_owned());
+                }
+                let row = card.row(40.0);
+                let running = RectF::xywh(row.left, row.top + 4.0, 170.0, 30.0);
+                if let Some(exe) = self.running_menu(ui, Id("trigger-running", 0), running) {
+                    self.set_trigger_program(&action.id, exe);
+                }
+                let browse = RectF::xywh(running.right + 8.0, running.top, 90.0, 30.0);
+                if ui.button(browse, "Browse", Style::Normal) {
+                    let purpose = FilePurpose::TriggerProgram(action.id.clone());
+                    self.pick_file(FileKind::OpenProgram, "", purpose);
+                }
+                if action.repeat_mode == MacroRepeatMode::RepeatWhileHolding {
+                    ui.note(&mut card, "Runs once, because no button is held.");
+                }
+            }
+            Hotkey { modifiers, key } => {
+                let text = "Works in every program and comes before key assignments. For a \
+                            shortcut with the Windows key, choose Win here instead of pressing it.";
+                ui.note(&mut card, text);
+                let waiting = self.capture == Some(Capture::Hotkey(action.id.clone()));
+                let (label, style) = match (waiting, key.is_empty()) {
+                    (true, _) => ("Press the keys, or Esc".to_owned(), Style::Primary),
+                    (false, true) => ("Set a shortcut".to_owned(), Style::Primary),
+                    (false, false) => (chord_text(modifiers, key), Style::Normal),
+                };
+                let row = card.row(42.0);
+                let button = RectF::new(row.left, row.top, row.right, row.top + 32.0);
+                if ui.button(button, &label, style) {
+                    self.capture = (!waiting).then(|| Capture::Hotkey(action.id.clone()));
+                }
+                let options = MODIFIERS.map(|(m, name)| (name, modifiers.contains(&m)));
+                if let Some(i) = ui.pills(&mut card, &options) {
+                    let mut modifiers = modifiers.clone();
+                    toggle_modifier(&mut modifiers, MODIFIERS[i].0);
+                    self.set_hotkey(&action.id, modifiers, key.clone());
+                }
+                if blocks_typing(modifiers, key) {
+                    let text = "You cannot type this key any more while the shortcut exists. Add \
+                                Ctrl, Alt or Win to keep it.";
+                    ui.note_colored(&mut card, text, COLOR_WARNING);
+                }
+            }
+        }
+        if action.trigger != Manual && !self.data.config.general.enable_remapping {
+            let text = "Button assignments are turned off in the settings, so nothing starts by \
+                        itself.";
+            ui.note_colored(&mut card, text, COLOR_WARNING);
+        }
+        ui.end_card(card)
     }
 
     fn steps_card(
@@ -564,11 +815,10 @@ impl Studio {
                 })
             }
             HapticPulse { waveform } => {
-                let waveforms = HapticWaveform::all_presets();
-                let names: Vec<_> = waveforms.iter().map(|w| w.label()).collect();
+                let names = WAVEFORMS.map(HapticWaveform::label);
                 let i = choose(ui, id, area, &names, waveform.label())?;
                 Some(HapticPulse {
-                    waveform: waveforms[i],
+                    waveform: WAVEFORMS[i],
                 })
             }
             SwitchProfile { profile } => {
@@ -632,4 +882,45 @@ pub(super) fn list_row(ui: &mut Ui, list: &mut Card, title: &str, sub: &str, act
     let bottom = RectF::xywh(text.left, row.top + 21.0, text.width(), 18.0);
     ui.text(bottom, sub, F::Small, COLOR_TEXT_TERTIARY, Left);
     clicked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::remap::parse_key_name;
+
+    #[test]
+    fn templates_have_steps_that_work() {
+        let templates = templates();
+        assert!(templates.len() > smart_action_presets().len() + 9);
+        for (i, action) in templates.iter().enumerate() {
+            let name = &action.name;
+            assert!(templates[..i].iter().all(|t| t.name != *name), "{name}");
+            assert!(!action.steps.is_empty(), "{name}");
+            for step in action.steps.iter().chain(&action.on_release_steps) {
+                if let SmartActionStep::KeyChord { key, .. } = step {
+                    assert!(parse_key_name(key).is_some(), "{name}: {key}");
+                }
+            }
+            match &action.trigger {
+                SmartActionTrigger::Manual => {}
+                SmartActionTrigger::OnAppFocus { exe } => {
+                    assert!(exe.to_ascii_lowercase().ends_with(".exe"), "{name}");
+                }
+                SmartActionTrigger::Hotkey { modifiers, key } => {
+                    assert!(parse_key_name(key).is_some(), "{name}: {key}");
+                    assert!(!blocks_typing(modifiers, key), "{name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn warns_about_shortcuts_that_block_typing() {
+        assert!(blocks_typing(&[], "A"));
+        assert!(blocks_typing(&[KeyMod::Shift], "F"));
+        assert!(!blocks_typing(&[], "F13"));
+        assert!(!blocks_typing(&[KeyMod::Alt], "A"));
+        assert!(!blocks_typing(&[], ""));
+    }
 }

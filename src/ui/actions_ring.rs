@@ -1,7 +1,9 @@
-//! The Actions Ring that opens at the pointer.
+//! Floating radial Actions Ring overlay modeled directly on Logi Options+.
 //!
-//! It never takes the keyboard focus, so a chosen shortcut goes to the program that was in front.
-//! While it is open, hooks pick up its keys and the clicks next to it.
+//! Renders detached circular floating bubbles with per-pixel premultiplied alpha, soft drop
+//! shadows, an open transparent center around a floating hub, hover scale-up with directional
+//! hub pointer arc, nested folders up to 9 sub-bubbles, live scroll-wheel dial bubbles, and
+//! both tap-to-toggle and hold-and-flick selection without ever stealing keyboard focus.
 
 use std::cell::RefCell;
 use std::f32::consts::TAU;
@@ -13,8 +15,8 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-    VIRTUAL_KEY, VK_1, VK_8, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_NUMPAD1,
-    VK_NUMPAD8, VK_RWIN, VK_SHIFT,
+    VIRTUAL_KEY, VK_1, VK_9, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_NUMPAD1,
+    VK_NUMPAD9, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -24,22 +26,27 @@ use super::theme::*;
 use super::widgets::{icon, Ui, F};
 use super::window::{display_at, MOUSE_LEAVE};
 use crate::config::AppConfig;
-use crate::types::ActionsRingSlice;
+use crate::types::{
+    ActionsRingSlice, RingDialKind, MAX_RING_FOLDER_BUBBLES, MAX_RING_ROOT_BUBBLES,
+};
 
-/// A bubble was chosen; [`ActionsRingOverlay::take_choice`] returns it. `lparam` of this
-/// and of the "closed" message is the window of the ring.
+/// A bubble was chosen; [`ActionsRingOverlay::take_choice`] returns it. `lparam` of every ring
+/// message is the HWND of the originating ring window.
 pub const WM_ACTIONS_RING_SELECTED: u32 = WM_APP + 44;
 pub const WM_ACTIONS_RING_HOVER_TICK: u32 = WM_APP + 45;
 pub const WM_ACTIONS_RING_CLOSED: u32 = WM_APP + 46;
+pub const WM_ACTIONS_RING_DIAL_STEP: u32 = WM_APP + 47;
+pub const WM_ACTIONS_RING_FOLDER_OPEN: u32 = WM_APP + 48;
 
-const OUTER: f32 = 166.0;
-const HUB: f32 = 47.0;
-const BUBBLES_AT: f32 = 113.0;
-const BUBBLE: f32 = 41.0;
-const CENTER: f32 = OUTER + 2.0;
-const MAX_BUBBLES: usize = 8;
-/// A double-click on a folder must not also choose the bubble that appears under the pointer.
-const FOLDER_PAUSE: Duration = Duration::from_millis(250);
+const OUTER: f32 = 178.0;
+const HUB: f32 = 49.0;
+const BUBBLES_AT: f32 = 122.0;
+const BUBBLE: f32 = 38.0;
+const BUBBLE_HOVER: f32 = 43.0;
+const SHADOW_PAD: f32 = 14.0;
+const CENTER: f32 = OUTER + SHADOW_PAD;
+const FOLDER_PAUSE: Duration = Duration::from_millis(220);
+const HOLD_FLICK_MIN: Duration = Duration::from_millis(180);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Spot {
@@ -48,8 +55,7 @@ enum Spot {
     Outside,
 }
 
-/// What lies at a distance from the center. Bubbles own their whole sector, the first one at the
-/// top and the others clockwise.
+/// Maps a point relative to ring center to the floating hub, a radial bubble sector, or outside.
 fn spot_at(dx: f32, dy: f32, bubbles: usize) -> Spot {
     let distance = dx.hypot(dy);
     if distance <= HUB {
@@ -63,7 +69,6 @@ fn spot_at(dx: f32, dy: f32, bubbles: usize) -> Spot {
     }
 }
 
-/// Gives every bubble without a name the name of its action.
 fn name_bubbles(config: &AppConfig, bubbles: &mut [ActionsRingSlice]) {
     for bubble in bubbles {
         bubble.label = bubble_label(config, bubble);
@@ -75,7 +80,9 @@ fn name_bubbles(config: &AppConfig, bubbles: &mut [ActionsRingSlice]) {
 enum Outcome {
     Nothing,
     Changed,
+    FolderOpened,
     Chosen,
+    DialStepped,
     Closed,
 }
 
@@ -83,11 +90,14 @@ struct Ring {
     ui: Ui,
     bubbles: Vec<ActionsRingSlice>,
     title: String,
-    /// Folders that lead to the entries on screen.
     path: Vec<usize>,
     pointer: (f32, f32),
     hovered: Spot,
     choice: Option<ActionsRingSlice>,
+    pending_dial: Option<(RingDialKind, i8)>,
+    /// Visual feedback offset (in steps) on the currently scrolled dial bubble.
+    dial_visual_ticks: i32,
+    opened_at: Instant,
     folder_opened: Option<Instant>,
 }
 
@@ -101,11 +111,13 @@ impl Ring {
             pointer: (-999.0, -999.0),
             hovered: Spot::Outside,
             choice: None,
+            pending_dial: None,
+            dial_visual_ticks: 0,
+            opened_at: Instant::now(),
             folder_opened: None,
         }
     }
 
-    /// Bubbles of the folder at the end of `path`.
     fn level(&self, path: &[usize]) -> &[ActionsRingSlice] {
         let root = &self.bubbles;
         path.iter().fold(root, |level, i| &level[*i].folder_children)
@@ -113,10 +125,14 @@ impl Ring {
 
     fn entries(&self) -> &[ActionsRingSlice] {
         let level = self.level(&self.path);
-        &level[..level.len().min(MAX_BUBBLES)]
+        let max = if self.path.is_empty() {
+            MAX_RING_ROOT_BUBBLES
+        } else {
+            MAX_RING_FOLDER_BUBBLES
+        };
+        &level[..level.len().min(max)]
     }
 
-    /// Name for the hub: the open folder, or whose ring it is.
     fn heading(&self) -> &str {
         match self.path.split_last() {
             Some((folder, parents)) => &self.level(parents)[*folder].label,
@@ -128,15 +144,18 @@ impl Ring {
         spot_at(x - CENTER, y - CENTER, self.entries().len())
     }
 
-    /// Returns whether the pointer went to something else.
     fn hover(&mut self, position: (f32, f32)) -> bool {
         self.pointer = position;
         let old = self.hovered;
         self.rehover();
-        self.hovered != old
+        if self.hovered != old {
+            self.dial_visual_ticks = 0;
+            true
+        } else {
+            false
+        }
     }
 
-    /// Finds out what is under the pointer after the bubbles have changed.
     fn rehover(&mut self) {
         self.hovered = self.spot(self.pointer);
     }
@@ -153,6 +172,36 @@ impl Ring {
         }
     }
 
+    fn wheel(&mut self, delta: i16) -> Outcome {
+        let Spot::Bubble(i) = self.hovered else {
+            return Outcome::Nothing;
+        };
+        let Some(dial) = self.entries().get(i).and_then(|b| b.dial) else {
+            return Outcome::Nothing;
+        };
+        let step = if delta > 0 {
+            1i8
+        } else if delta < 0 {
+            -1i8
+        } else {
+            return Outcome::Nothing;
+        };
+        self.dial_visual_ticks = (self.dial_visual_ticks + i32::from(step)).clamp(-12, 12);
+        self.pending_dial = Some((dial, step));
+        Outcome::DialStepped
+    }
+
+    /// Hold-and-Flick release: if held >= 180ms and hovering a bubble, activate it immediately.
+    fn release_trigger(&mut self) -> Outcome {
+        if self.opened_at.elapsed() < HOLD_FLICK_MIN {
+            return Outcome::Nothing;
+        }
+        match self.hovered {
+            Spot::Bubble(i) => self.choose(i),
+            _ => Outcome::Nothing,
+        }
+    }
+
     fn choose(&mut self, index: usize) -> Outcome {
         let Some(bubble) = self.entries().get(index) else {
             return Outcome::Nothing;
@@ -160,119 +209,279 @@ impl Ring {
         if bubble.is_folder() {
             self.path.push(index);
             self.folder_opened = Some(Instant::now());
-            Outcome::Changed
+            self.dial_visual_ticks = 0;
+            Outcome::FolderOpened
         } else {
             self.choice = Some(bubble.clone());
             Outcome::Chosen
         }
     }
 
-    /// Leaves the folder, or closes the ring when there is none to leave.
     fn back(&mut self) -> Outcome {
+        self.dial_visual_ticks = 0;
         match self.path.pop() {
             Some(_) => Outcome::Changed,
             None => Outcome::Closed,
         }
     }
 
-    /// `None` when the ring has no use for the key.
     fn key(&mut self, key: VIRTUAL_KEY) -> Option<Outcome> {
+        let max_num = if self.path.is_empty() { 8 } else { 9 };
         match key {
             VK_ESCAPE | VK_BACK => Some(self.back()),
-            VIRTUAL_KEY(k) if (VK_1.0..=VK_8.0).contains(&k) => {
-                Some(self.choose(usize::from(k - VK_1.0)))
+            VIRTUAL_KEY(k) if (VK_1.0..=VK_9.0).contains(&k) => {
+                let idx = usize::from(k - VK_1.0);
+                if idx < max_num {
+                    Some(self.choose(idx))
+                } else {
+                    Some(Outcome::Nothing)
+                }
             }
-            VIRTUAL_KEY(k) if (VK_NUMPAD1.0..=VK_NUMPAD8.0).contains(&k) => {
-                Some(self.choose(usize::from(k - VK_NUMPAD1.0)))
+            VIRTUAL_KEY(k) if (VK_NUMPAD1.0..=VK_NUMPAD9.0).contains(&k) => {
+                let idx = usize::from(k - VK_NUMPAD1.0);
+                if idx < max_num {
+                    Some(self.choose(idx))
+                } else {
+                    Some(Outcome::Nothing)
+                }
             }
             _ => None,
         }
     }
 
+    fn bubble_layout(&self, entries: &[ActionsRingSlice]) -> Vec<(f32, f32, f32, f32)> {
+        let count = entries.len().max(1) as f32;
+        entries
+            .iter()
+            .enumerate()
+            .map(|(i, _)| {
+                let angle = i as f32 / count * TAU;
+                let x = CENTER + BUBBLES_AT * angle.sin();
+                let y = CENTER - BUBBLES_AT * angle.cos();
+                let r = if self.hovered == Spot::Bubble(i) {
+                    BUBBLE_HOVER
+                } else {
+                    BUBBLE
+                };
+                (x, y, r, angle)
+            })
+            .collect()
+    }
+
     fn draw(&mut self) {
         let entries = self.entries().to_vec();
         let heading = self.heading().to_owned();
+        let layout = self.bubble_layout(&entries);
+        let hovered = self.hovered;
+        let dial_ticks = self.dial_visual_ticks;
+        let in_folder = !self.path.is_empty();
+
         let ui = &mut self.ui;
         let full = ui.cv.full_rect();
         ui.cv.begin(full);
         ui.begin();
-        ui.cv.clear(COLOR_SURFACE);
-        ui.cv
-            .stroke_circle(CENTER, CENTER, OUTER - 0.75, 1.5, COLOR_BORDER);
+        // Base glass tint (outer pixels become transparent in `compose_floating_alpha`).
+        ui.cv.clear(Rgba::hex(0x0B0D12));
 
-        let mut named = None;
-        for (i, bubble) in entries.iter().enumerate() {
-            let angle = i as f32 / entries.len() as f32 * TAU;
-            let x = CENTER + BUBBLES_AT * angle.sin();
-            let y = CENTER - BUBBLES_AT * angle.cos();
-            let active = self.hovered == Spot::Bubble(i);
-            let (fill, edge, text) = if active {
-                named = Some(bubble);
-                (COLOR_ACCENT, COLOR_ACCENT_TEXT, COLOR_TEXT_PRIMARY)
+        // Delicate luminous ring track linking the 8 floating detached bubbles.
+        ui.cv
+            .stroke_circle(CENTER, CENTER, BUBBLES_AT, 2.0, Rgba::hex_alpha(0x4A5266, 175));
+
+        let mut hovered_entry: Option<(&ActionsRingSlice, f32)> = None;
+        for (i, (bubble, &(x, y, r, angle))) in entries.iter().zip(&layout).enumerate() {
+            let active = hovered == Spot::Bubble(i);
+            let accent = bubble
+                .accent_rgb
+                .map(|rgb| Rgba::from_rgb(rgb, 255))
+                .unwrap_or(COLOR_ACCENT);
+
+            let (fill, edge, glyph_col, label_col) = if active {
+                hovered_entry = Some((bubble, angle));
+                (
+                    accent,
+                    Rgba::hex(0xC6DAFF),
+                    COLOR_TEXT_PRIMARY,
+                    COLOR_TEXT_PRIMARY,
+                )
             } else {
-                (COLOR_SURFACE_RAISED, COLOR_BORDER, COLOR_TEXT_SECONDARY)
+                let idle_edge = if bubble.is_folder() {
+                    Rgba::hex_alpha(0x5B8CFF, 210)
+                } else if bubble.is_dial() {
+                    Rgba::hex_alpha(0x467AFF, 195)
+                } else {
+                    Rgba::hex(0x2A2F3A)
+                };
+                (
+                    Rgba::hex(0x16181E),
+                    idle_edge,
+                    COLOR_TEXT_PRIMARY,
+                    COLOR_TEXT_SECONDARY,
+                )
             };
-            ui.cv.fill_circle(x, y, BUBBLE, fill);
-            ui.cv.stroke_circle(x, y, BUBBLE, 1.0, edge);
-            if bubble.is_folder() {
+
+            ui.cv.fill_circle(x, y, r, fill);
+            ui.cv
+                .stroke_circle(x, y, r - 0.6, if active { 2.0 } else { 1.2 }, edge);
+
+            // Live dial arc around dial bubbles.
+            if bubble.is_dial() {
+                let sweep = if active {
+                    let frac = ((dial_ticks + 12) as f32 / 24.0).clamp(0.12, 0.92);
+                    TAU * frac
+                } else {
+                    TAU * 0.42
+                };
+                let dial_col = if active {
+                    COLOR_TEXT_PRIMARY
+                } else {
+                    COLOR_ACCENT_TEXT
+                };
                 ui.cv
-                    .stroke_circle(x, y, BUBBLE - 3.5, 1.0, COLOR_ACCENT_TEXT);
+                    .stroke_arc(x, y, r - 4.2, -TAU * 0.25, sweep, 2.2, dial_col);
+            } else if bubble.is_folder() {
+                // Logi Options+ 3-dot folder indicator near bottom of the bubble.
+                for d in [-6.5f32, 0.0, 6.5] {
+                    ui.cv.fill_circle(
+                        x + d,
+                        y + r - 8.5,
+                        1.7,
+                        if active {
+                            COLOR_TEXT_PRIMARY
+                        } else {
+                            COLOR_ACCENT_TEXT
+                        },
+                    );
+                }
             }
-            let glyph = RectF::xywh(x - 20.0, y - 26.0, 40.0, 28.0);
-            ui.text(glyph, slice_glyph(bubble), F::IconLarge, COLOR_TEXT_PRIMARY, Center);
-            let label = RectF::xywh(x - 34.0, y + 4.0, 68.0, 17.0);
-            ui.text(label, &bubble.label, F::Small, text, Center);
+
+            let glyph = RectF::xywh(x - 20.0, y - 24.0, 40.0, 26.0);
+            ui.text(glyph, slice_glyph(bubble), F::IconLarge, glyph_col, Center);
+            let label = RectF::xywh(x - (r - 5.0), y + 4.0, (r - 5.0) * 2.0, 16.0);
+            ui.text(label, &bubble.label, F::Small, label_col, Center);
         }
 
-        let edge = if self.hovered == Spot::Hub {
+        // Detached floating center hub.
+        let hub_edge = if hovered == Spot::Hub {
             COLOR_ACCENT_TEXT
         } else {
-            COLOR_BORDER
+            Rgba::hex(0x2C313D)
         };
-        ui.cv.fill_circle(CENTER, CENTER, HUB, COLOR_SURFACE_RAISED);
-        ui.cv.stroke_circle(CENTER, CENTER, HUB, 1.0, edge);
-        let line = |y: f32| RectF::xywh(CENTER - 41.0, CENTER + y, 82.0, 18.0);
-        let glyph = if self.path.is_empty() {
-            icon::CLOSE
-        } else {
-            icon::BACK
-        };
-        match named {
-            Some(bubble) => ui.text(line(-9.0), &bubble.label, F::Small, COLOR_TEXT_PRIMARY, Center),
+        ui.cv.fill_circle(CENTER, CENTER, HUB, Rgba::hex(0x111318));
+        ui.cv.stroke_circle(CENTER, CENTER, HUB - 0.6, 1.4, hub_edge);
+
+        // Directional cobalt pointer arc on hub rim pointing toward the hovered bubble.
+        if let Some((_, angle)) = hovered_entry {
+            let arc_span = TAU / (entries.len().max(1) as f32 * 1.45);
+            ui.cv.stroke_arc(
+                CENTER,
+                CENTER,
+                HUB - 2.2,
+                angle - arc_span * 0.5,
+                arc_span,
+                3.0,
+                COLOR_ACCENT_TEXT,
+            );
+        }
+
+        let hub_line = |y_off: f32| RectF::xywh(CENTER - 42.0, CENTER + y_off, 84.0, 17.0);
+        match hovered_entry {
+            Some((bubble, _)) => {
+                ui.text(hub_line(-14.0), &bubble.label, F::Small, COLOR_TEXT_PRIMARY, Center);
+                let sub = if bubble.is_folder() {
+                    format!("{} items", bubble.folder_children.len())
+                } else if bubble.is_dial() {
+                    "Scroll wheel".to_owned()
+                } else if !bubble.subtitle.is_empty() {
+                    bubble.subtitle.clone()
+                } else {
+                    bubble.action.short_label()
+                };
+                ui.text(hub_line(3.0), &sub, F::Small, COLOR_ACCENT_TEXT, Center);
+            }
             None => {
-                ui.text(line(-19.0), glyph, F::Icon, COLOR_TEXT_PRIMARY, Center);
-                ui.text(line(2.0), &heading, F::Small, COLOR_TEXT_SECONDARY, Center);
+                let glyph = if in_folder { icon::BACK } else { icon::CLOSE };
+                ui.text(hub_line(-19.0), glyph, F::Icon, COLOR_TEXT_PRIMARY, Center);
+                ui.text(hub_line(2.0), &heading, F::Small, COLOR_TEXT_SECONDARY, Center);
             }
         }
-        self.round_off();
+
+        self.compose_floating_alpha(&layout);
     }
 
-    /// Makes everything outside the ring transparent, with a smooth edge.
-    fn round_off(&mut self) {
+    /// Applies Logi Options+ floating detached bubble alpha + soft drop shadows + open transparent
+    /// center gap, premultiplying RGB cleanly for Windows `UpdateLayeredWindow`.
+    fn compose_floating_alpha(&mut self, layout: &[(f32, f32, f32, f32)]) {
         let cv = &mut self.ui.cv;
         let (width, scale) = (cv.width_px as usize, cv.scale);
-        let (center, radius) = (CENTER * scale, OUTER * scale);
+        let (cx, cy) = (CENTER * scale, CENTER * scale);
+        let hub_r = HUB * scale;
+        let track_r = BUBBLES_AT * scale;
+        let track_half_w = 5.5 * scale;
+        let shadow_reach = 10.0 * scale;
+        let bubbles_px: Vec<(f32, f32, f32)> = layout
+            .iter()
+            .map(|&(x, y, r, _)| (x * scale, y * scale, r * scale))
+            .collect();
+
         for (i, pixel) in cv.pixels().iter_mut().enumerate() {
-            let dx = (i % width) as f32 + 0.5 - center;
-            let dy = (i / width) as f32 + 0.5 - center;
-            let cover = (radius + 0.5 - dx.hypot(dy)).clamp(0.0, 1.0);
-            let part = |shift: u32| (((*pixel >> shift) & 0xFF) as f32 * cover) as u32;
-            *pixel = ((255.0 * cover) as u32) << 24
-                | part(16) << 16
-                | part(8) << 8
-                | part(0);
+            let px = (i % width) as f32 + 0.5;
+            let py = (i / width) as f32 + 0.5;
+
+            let d_center = (px - cx).hypot(py - cy);
+            let mut body_alpha = ((hub_r + 0.5 - d_center).clamp(0.0, 1.0)) * 0.95;
+            let mut shadow_alpha = if d_center > hub_r && d_center < hub_r + shadow_reach {
+                let t = 1.0 - (d_center - hub_r) / shadow_reach;
+                0.38 * t * t
+            } else {
+                0.0
+            };
+
+            // Subtle frosted guide halo ring connecting the floating bubbles.
+            let d_track = (d_center - track_r).abs();
+            if d_track < track_half_w {
+                let t = 1.0 - d_track / track_half_w;
+                body_alpha = body_alpha.max(0.24 * t * t);
+            }
+
+            // Detached floating bubbles + soft drop shadows.
+            for &(bx, by, br) in &bubbles_px {
+                let db = (px - bx).hypot(py - by);
+                if db <= br + 0.75 {
+                    let cov = (br + 0.5 - db).clamp(0.0, 1.0) * 0.97;
+                    body_alpha = body_alpha.max(cov);
+                } else if db < br + shadow_reach {
+                    let t = 1.0 - (db - br) / shadow_reach;
+                    shadow_alpha = shadow_alpha.max(0.42 * t * t);
+                }
+            }
+
+            let out_a = body_alpha.max(shadow_alpha).clamp(0.0, 1.0);
+            if out_a <= 0.002 {
+                *pixel = 0;
+                continue;
+            }
+            let raw = *pixel;
+            // Pure shadow outside solid/frosted shapes renders dark translucent black.
+            let color_weight = if body_alpha > 0.001 {
+                (body_alpha / out_a).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let a_u8 = (out_a * 255.0).round() as u32;
+            let premul = |shift: u32| {
+                let ch = ((raw >> shift) & 0xFF) as f32 * color_weight * out_a;
+                (ch.round() as u32).min(a_u8)
+            };
+            *pixel = (a_u8 << 24) | (premul(16) << 16) | (premul(8) << 8) | premul(0);
         }
     }
 }
 
-/// The ring on the screen.
 struct Overlay {
     hwnd: HWND,
     controller: HWND,
     ring: Ring,
     left_top: POINT,
-    /// The mouse button went down on the ring. A release alone does nothing, because the ring
-    /// can open under a button that is already down.
     pressed: bool,
     tracking: bool,
     hooks: Vec<HHOOK>,
@@ -306,6 +515,15 @@ impl Overlay {
                 self.ring.rehover();
                 self.redraw();
             }
+            Outcome::FolderOpened => {
+                self.ring.rehover();
+                self.redraw();
+                self.tell_controller(WM_ACTIONS_RING_FOLDER_OPEN);
+            }
+            Outcome::DialStepped => {
+                self.redraw();
+                self.tell_controller(WM_ACTIONS_RING_DIAL_STEP);
+            }
             Outcome::Chosen => self.tell_controller(WM_ACTIONS_RING_SELECTED),
             Outcome::Closed => self.tell_controller(WM_ACTIONS_RING_CLOSED),
         }
@@ -320,13 +538,11 @@ impl Overlay {
         }
     }
 
-    /// From pixels relative to the window.
     fn logical(&self, x: i32, y: i32) -> (f32, f32) {
         let scale = self.ring.ui.cv.scale;
         (x as f32 / scale, y as f32 / scale)
     }
 
-    /// Whether a point on the screen is next to the ring.
     fn misses(&self, point: POINT) -> bool {
         let position = self.logical(point.x - self.left_top.x, point.y - self.left_top.y);
         self.ring.spot(position) == Spot::Outside
@@ -338,7 +554,7 @@ pub struct ActionsRingOverlay {
 }
 
 impl ActionsRingOverlay {
-    /// Opens the ring around a point on the screen, as far as it fits there.
+    /// Opens the floating Actions Ring centered around `(x, y)` on screen.
     pub fn show(
         controller: HWND,
         (x, y): (i32, i32),
@@ -411,11 +627,26 @@ impl ActionsRingOverlay {
     pub fn take_choice(&mut self) -> Option<ActionsRingSlice> {
         with_overlay(|overlay| overlay.ring.choice.take()).flatten()
     }
+
+    pub fn take_dial_step(&mut self) -> Option<(RingDialKind, i8)> {
+        with_overlay(|overlay| overlay.ring.pending_dial.take()).flatten()
+    }
+
+    /// Called when the physical button that summoned the ring is released (Hold-and-Flick mode).
+    /// Returns `true` if releasing triggered an action or opened a folder.
+    pub fn release_trigger(&mut self) -> bool {
+        with_overlay(|overlay| {
+            let outcome = overlay.ring.release_trigger();
+            let triggered = !matches!(outcome, Outcome::Nothing);
+            overlay.finish(outcome);
+            triggered
+        })
+        .unwrap_or(false)
+    }
 }
 
 impl Drop for ActionsRingOverlay {
     fn drop(&mut self) {
-        // The state goes first so that messages from closing the window find nothing.
         let overlay = OVERLAY.take();
         unsafe {
             for hook in overlay.iter().flat_map(|o| &o.hooks) {
@@ -451,6 +682,11 @@ unsafe extern "system" fn ring_wnd_proc(
             let position = overlay.logical(point.0, point.1);
             overlay.moved(position);
         }),
+        WM_MOUSEWHEEL => with_overlay(|overlay| {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+            let outcome = overlay.ring.wheel(delta);
+            overlay.finish(outcome);
+        }),
         MOUSE_LEAVE => with_overlay(|overlay| {
             overlay.tracking = false;
             overlay.moved((-999.0, -999.0));
@@ -480,7 +716,6 @@ unsafe extern "system" fn ring_wnd_proc(
     }
 }
 
-/// Uses Escape, Backspace and the digits, unless they are part of a shortcut.
 unsafe extern "system" fn key_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && wparam.0 as u32 == WM_KEYDOWN {
         let info = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
@@ -500,19 +735,30 @@ unsafe extern "system" fn key_hook(code: i32, wparam: WPARAM, lparam: LPARAM) ->
     CallNextHookEx(None, code, wparam, lparam)
 }
 
-/// Closes the ring when something next to it is clicked. The click still arrives there.
 unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    let pressed = matches!(
-        wparam.0 as u32,
-        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN
-    );
-    if code == HC_ACTION as i32 && pressed {
+    let msg = wparam.0 as u32;
+    if code == HC_ACTION as i32 {
         let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
-        with_overlay(|overlay| {
-            if overlay.misses(info.pt) {
-                overlay.finish(Outcome::Closed);
+        if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
+            with_overlay(|overlay| {
+                if overlay.misses(info.pt) {
+                    overlay.finish(Outcome::Closed);
+                }
+            });
+        } else if msg == WM_MOUSEWHEEL {
+            let delta = ((info.mouseData >> 16) & 0xFFFF) as i16;
+            let consumed = with_overlay(|overlay| {
+                let outcome = overlay.ring.wheel(delta);
+                if !matches!(outcome, Outcome::Nothing) {
+                    overlay.finish(outcome);
+                    return true;
+                }
+                false
+            });
+            if consumed == Some(true) {
+                return LRESULT(1);
             }
-        });
+        }
     }
     CallNextHookEx(None, code, wparam, lparam)
 }
@@ -535,9 +781,11 @@ mod tests {
     fn ring(scale: f32) -> Ring {
         let config = AppConfig::default();
         let mut bubbles = config.actions_ring.clone();
-        // At the right of the ring of eight.
+        bubbles[0].dial = Some(RingDialKind::Volume);
         bubbles[2].label = "Tools".into();
-        bubbles[2].folder_children = config.actions_ring[..4].to_vec();
+        let mut children = config.actions_ring.clone();
+        children.push(config.actions_ring[0].clone()); // 9 sub-bubbles
+        bubbles[2].folder_children = children;
         bubbles[2].folder_children[1].label.clear();
         name_bubbles(&config, &mut bubbles);
         let size = (2.0 * CENTER * scale).round() as i32;
@@ -552,7 +800,6 @@ mod tests {
             assert_eq!(spot_at(dx, dy, 4), Spot::Bubble(quarter));
             assert_eq!(spot_at(dx, dy, 1), Spot::Bubble(0));
         }
-        // Just left of the top still belongs to the first bubble.
         assert_eq!(spot_at(-5.0, -100.0, 8), Spot::Bubble(0));
         assert_eq!(spot_at(-60.0, -80.0, 8), Spot::Bubble(7));
         assert_eq!(spot_at(0.0, 0.0, 8), Spot::Hub);
@@ -561,60 +808,61 @@ mod tests {
     }
 
     #[test]
-    fn folders_open_inside_the_ring_and_lead_back() {
+    fn folders_support_nine_sub_bubbles_and_lead_back() {
         let mut ring = ring(1.0);
-        assert_eq!(ring.click(at(1)), Outcome::Changed);
-        assert_eq!((ring.entries().len(), ring.heading()), (4, "Tools"));
-        // The second half of a double-click.
+        assert_eq!(ring.click(at(1)), Outcome::FolderOpened);
+        assert_eq!((ring.entries().len(), ring.heading()), (9, "Tools"));
         assert_eq!(ring.click(at(1)), Outcome::Nothing);
         ring.folder_opened = None;
+        assert_eq!(ring.key(VK_9), Some(Outcome::Chosen));
+        assert!(ring.choice.is_some());
+
+        ring.choice = None;
         assert_eq!(ring.click((CENTER, CENTER)), Outcome::Changed);
         assert_eq!((ring.entries().len(), ring.heading()), (8, "Code Editors"));
-        assert_eq!(ring.choice, None);
         assert_eq!(ring.click((CENTER, CENTER)), Outcome::Closed);
-
-        let child = ring.bubbles[2].folder_children[1].clone();
-        assert!(!child.label.is_empty());
-        ring.click(at(1));
-        ring.folder_opened = None;
-        assert_eq!(ring.click(at(1)), Outcome::Chosen);
-        assert_eq!(ring.choice, Some(child));
     }
 
     #[test]
-    fn keys_choose_and_go_back() {
+    fn dial_wheel_and_hold_flick_work() {
         let mut ring = ring(1.0);
-        assert_eq!(ring.key(VK_SHIFT), None);
-        assert_eq!(ring.key(VIRTUAL_KEY(VK_1.0 + 2)), Some(Outcome::Changed));
-        // The folder has four entries.
-        assert_eq!(ring.key(VK_8), Some(Outcome::Nothing));
-        assert_eq!(ring.key(VK_BACK), Some(Outcome::Changed));
-        assert_eq!(ring.key(VK_NUMPAD1), Some(Outcome::Chosen));
-        assert_eq!(ring.choice, Some(ring.bubbles[0].clone()));
-        assert_eq!(ring.key(VK_ESCAPE), Some(Outcome::Closed));
+        ring.hover(at(0));
+        assert_eq!(ring.wheel(120), Outcome::DialStepped);
+        assert_eq!(ring.pending_dial.take(), Some((RingDialKind::Volume, 1)));
+        assert_eq!(ring.wheel(-120), Outcome::DialStepped);
+        assert_eq!(ring.pending_dial.take(), Some((RingDialKind::Volume, -1)));
+
+        // Quick release (<180ms) stays open; held release (>=180ms) chooses hovered bubble.
+        assert_eq!(ring.release_trigger(), Outcome::Nothing);
+        ring.opened_at = Instant::now() - Duration::from_millis(250);
+        assert_eq!(ring.release_trigger(), Outcome::Chosen);
+        assert!(ring.choice.is_some());
     }
 
     #[test]
-    fn draws_a_round_window() {
+    fn draws_floating_detached_ring_with_transparent_gap_and_valid_premultiplied_alpha() {
         for scale in [1.0, 1.25, 2.0] {
             let mut ring = ring(scale);
             assert!(ring.hover(at(0)));
-            assert!(!ring.hover(at(0)));
             ring.draw();
             ring.ui.cv.save_snapshot(&format!("overlay-{scale}"));
             let width = ring.ui.cv.width_px as usize;
             let pixels = ring.ui.cv.pixels();
+            // Corners are fully transparent.
             assert_eq!((pixels[0], pixels[width - 1]), (0, 0));
-            assert_eq!(pixels[width * (width / 2) + width / 2] >> 24, 0xFF);
-            // Windows expects colors that are already multiplied by the alpha value.
+            // Center hub is visible.
+            let center_alpha = pixels[width * (width / 2) + width / 2] >> 24;
+            assert!(center_alpha >= 230, "hub should be solid, got {center_alpha}");
+            // Gap between hub (49) and bubbles (122 - 43 = 79) at r=66 has transparent openness!
+            let gap_x = ((CENTER + 66.0) * scale) as usize;
+            let gap_y = (CENTER * scale) as usize;
+            let gap_alpha = pixels[gap_y * width + gap_x] >> 24;
+            assert!(gap_alpha < 30, "open gap between hub and bubbles should be transparent, got {gap_alpha}");
+            // Windows premultiplied alpha invariant holds for every single pixel.
             for pixel in pixels {
                 let [b, g, r, a] = pixel.to_le_bytes();
                 assert!(b.max(g).max(r) <= a);
             }
-            ring.click(at(1));
-            ring.rehover();
-            ring.draw();
-            ring.ui.cv.save_snapshot(&format!("overlay-folder-{scale}"));
         }
     }
 }

@@ -1,13 +1,106 @@
-//! Chooses the action of a button, gesture direction or ring bubble.
+//! Chooses the action of a button, key, gesture direction or ring bubble.
 
 use super::assignments::{gesture_parts, Binding};
+use super::haptics::WAVEFORMS;
+use super::keycontrol::KeyBinding;
 use super::*;
 use crate::remap::{gesture_preset_action, parse_key_name, smart_action_presets};
-use crate::types::{GesturePreset, HapticWaveform, SmartAction};
+use crate::types::{GesturePreset, PluginAction, SmartAction};
+
+/// Every action for a certain program, grouped by [`PluginAction::category`].
+const PLUGINS: [PluginAction; 56] = {
+    use PluginAction::*;
+    [
+        ToggleMicMute,
+        Dictation,
+        Calculator,
+        WindowsSettings,
+        NewVirtualDesktop,
+        CloseVirtualDesktop,
+        FileExplorer,
+        NotificationCenter,
+        BrowserNewTab,
+        BrowserReopenTab,
+        BrowserIncognito,
+        BrowserFind,
+        BrowserDevTools,
+        BrowserBookmark,
+        BrowserReload,
+        BrowserZoomReset,
+        VscodeCommandPalette,
+        VscodeQuickOpen,
+        VscodeToggleTerminal,
+        VscodeFormatDoc,
+        VscodeFindInFiles,
+        VscodeToggleSidebar,
+        VscodeSplitEditor,
+        VscodeCommentLine,
+        VscodeGoToDef,
+        PhotoshopBrushUp,
+        PhotoshopBrushDown,
+        PhotoshopNewLayer,
+        PhotoshopMergeVisible,
+        PhotoshopZoomFit,
+        PhotoshopDeselect,
+        PhotoshopCrop,
+        PhotoshopExport,
+        PremiereRazor,
+        PremiereRippleDelete,
+        PremiereAddMarker,
+        PremiereFrameBack,
+        PremiereFrameForward,
+        ZoomToggleMute,
+        ZoomToggleVideo,
+        ZoomShareScreen,
+        ZoomRaiseHand,
+        TeamsToggleMute,
+        TeamsToggleVideo,
+        DiscordToggleMute,
+        DiscordToggleDeafen,
+        ExcelAutoSum,
+        ExcelFilterToggle,
+        ExcelInsertRow,
+        PptStartSlideShow,
+        PptNextSlide,
+        PptPrevSlide,
+        SpotifyLike,
+        SpotifyShuffle,
+        SpotifyRepeat,
+        PromptBuilder,
+    ]
+};
+const DIALS: &str = "Dials";
+
+/// Names of the plugin groups in the order of [`PLUGINS`], with the dials at the end.
+fn plugin_groups() -> Vec<&'static str> {
+    let mut groups: Vec<_> = PLUGINS.iter().map(|p| p.category()).collect();
+    groups.dedup();
+    groups.push(DIALS);
+    groups
+}
+
+fn plugin_group(action: &RemapAction) -> &'static str {
+    match action {
+        RemapAction::RingDial { .. } => DIALS,
+        RemapAction::Plugin { action } => action.category(),
+        _ => PLUGINS[0].category(),
+    }
+}
+
+fn plugin_actions(group: &str) -> Vec<RemapAction> {
+    if group == DIALS {
+        let dials = RingDialKind::all().iter();
+        let steps = |&dial| [-1, 1].map(|step| RemapAction::RingDial { dial, step });
+        return dials.flat_map(steps).collect();
+    }
+    let members = PLUGINS.into_iter().filter(|p| p.category() == group);
+    members.map(|action| RemapAction::Plugin { action }).collect()
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Target {
     Control(Binding),
+    Key(KeyBinding),
     /// One of the five directions of a gesture.
     Gesture(Binding, usize),
     Bubble {
@@ -24,18 +117,20 @@ enum Category {
     Mouse,
     Media,
     System,
+    Plugins,
     Launch,
     Device,
     Off,
 }
 
 impl Category {
-    const ALL: [(Self, &'static str, &'static str); 8] = [
+    const ALL: [(Self, &'static str, &'static str); 9] = [
         (Self::Shortcut, "Keyboard shortcut", icon::KEYBOARD),
         (Self::Smart, "Smart actions", icon::LIGHTNING),
         (Self::Mouse, "Pointer and layers", icon::MOUSE),
         (Self::Media, "Media", "\u{E768}"),
         (Self::System, "Windows", "\u{E7C4}"),
+        (Self::Plugins, "Plugins", icon::APPS),
         (Self::Launch, "Open or type", "\u{E8A7}"),
         (Self::Device, "Device", icon::SETTINGS),
         (Self::Off, "Default or off", "\u{E711}"),
@@ -46,7 +141,7 @@ impl Category {
         match action {
             KeyChord { .. } => Self::Shortcut,
             SmartAction { .. } | MacroSequence { .. } => Self::Smart,
-            Media { .. } => Self::Media,
+            Media { .. } | ToggleMicMute => Self::Media,
             System { .. } => Self::System,
             LaunchCommand { .. } | OpenUrl { .. } | TextMacro { .. } => Self::Launch,
             Gesture { .. } | GShiftHold | OpenActionsRing | DpiCycleUp | DpiCycleDown
@@ -57,7 +152,10 @@ impl Category {
                 | DeviceControlAction::ToggleSmartShift => Self::Mouse,
                 _ => Self::Device,
             },
-            SwitchHost { .. } | ToggleGameMode | HapticTest { .. } => Self::Device,
+            SwitchHost { .. } | ToggleGameMode | HapticTest { .. } | SwitchKeyLayer { .. } => {
+                Self::Device
+            }
+            Plugin { .. } | RingDial { .. } => Self::Plugins,
             Passthrough => Self::Shortcut,
             Disabled => Self::Off,
         }
@@ -69,6 +167,8 @@ pub(super) struct Picker {
     title: String,
     current: RemapAction,
     category: Category,
+    /// Open group of the plugins.
+    group: &'static str,
     pub chord: (Vec<KeyMod>, String),
     pub program: String,
     args: String,
@@ -83,6 +183,7 @@ impl Picker {
             title: title.to_owned(),
             current: current.clone(),
             category: Category::of(current),
+            group: plugin_group(current),
             chord: Default::default(),
             program: String::new(),
             args: String::new(),
@@ -218,6 +319,15 @@ impl Studio {
             Category::Shortcut => self.shortcut_options(ui, &mut card, &mut picker),
             Category::Smart => self.smart_options(ui, &mut card, &mut picker),
             Category::Launch => self.launch_options(ui, &mut card, &mut picker),
+            Category::Plugins => {
+                let groups = plugin_groups();
+                let options: Vec<_> = groups.iter().map(|g| (*g, *g == picker.group)).collect();
+                if let Some(i) = ui.pills(&mut card, &options) {
+                    picker.group = groups[i];
+                }
+                let actions = plugin_actions(picker.group);
+                action_grid(ui, &mut card, &self.data.config, &actions, &picker.current)
+            }
             category => {
                 let actions = plain_actions(category, &picker.target);
                 action_grid(ui, &mut card, &self.data.config, &actions, &picker.current)
@@ -235,9 +345,12 @@ impl Studio {
         bottom
     }
 
-    fn apply_choice(&mut self, target: Target, action: RemapAction) {
+    pub(super) fn apply_choice(&mut self, target: Target, action: RemapAction) {
         match target {
             Target::Control(binding) => {
+                self.edit(move |config| binding.store(config, Some(action)));
+            }
+            Target::Key(binding) => {
                 self.edit(move |config| binding.store(config, Some(action)));
             }
             Target::Gesture(binding, direction) => self.edit(move |config| {
@@ -418,7 +531,7 @@ pub(super) fn chord_text(modifiers: &[KeyMod], key: &str) -> String {
 fn plain_actions(category: Category, target: &Target) -> Vec<RemapAction> {
     use RemapAction::*;
     let device = |action| Device { action };
-    let on_control = matches!(target, Target::Control(_));
+    let on_control = matches!(target, Target::Control(_) | Target::Key(_));
     match category {
         Category::Mouse => {
             let mut actions = vec![
@@ -434,24 +547,31 @@ fn plain_actions(category: Category, target: &Target) -> Vec<RemapAction> {
             if on_control {
                 // These work only while a button is held.
                 actions.extend([GShiftHold, DpiShiftHold]);
+            }
+            if matches!(target, Target::Control(_)) {
                 actions.extend(gesture_preset_action(GesturePreset::WindowManagement, 38));
             }
             actions
         }
-        Category::Media => MEDIA.map(|action| Media { action }).to_vec(),
+        Category::Media => {
+            let media = MEDIA.map(|action| Media { action });
+            media.into_iter().chain([ToggleMicMute]).collect()
+        }
         Category::System => system_actions()
             .into_iter()
             .map(|action| System { action })
             .collect(),
         Category::Device => {
             let hosts = (0..3).map(|host_index| SwitchHost { host_index });
-            let haptics = HapticWaveform::all_presets().iter();
+            let layers = [0, 1].map(|layer| SwitchKeyLayer { layer });
+            let haptics = WAVEFORMS.into_iter();
             hosts
                 .chain([
                     ToggleGameMode,
                     device(DeviceControlAction::CycleLightingEffect),
                 ])
-                .chain(haptics.map(|w| HapticTest { waveform: *w }))
+                .chain(layers)
+                .chain(haptics.map(|waveform| HapticTest { waveform }))
                 .collect()
         }
         _ if on_control => vec![Passthrough, Disabled],
@@ -497,4 +617,45 @@ fn action_grid(
         }
     }
     chosen
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::plugins_catalog::plugin_categories;
+
+    #[test]
+    fn plugins_are_complete_and_grouped() {
+        let groups = plugin_groups();
+        for (i, group) in groups.iter().enumerate() {
+            // A group that is listed twice would mean that PLUGINS is not sorted by group.
+            assert!(!groups[..i].contains(group), "{group}");
+            for action in plugin_actions(group) {
+                assert_eq!(plugin_group(&action), *group);
+                assert_eq!(Category::of(&action), Category::Plugins);
+            }
+        }
+        for (i, plugin) in PLUGINS.iter().enumerate() {
+            assert!(!PLUGINS[..i].contains(plugin), "{plugin:?}");
+        }
+        for item in plugin_categories().into_iter().flat_map(|(_, items)| items) {
+            if let RemapAction::Plugin { action } = item.action {
+                assert!(PLUGINS.contains(&action), "{action:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn keys_get_no_gestures() {
+        let binding = KeyBinding {
+            device_id: String::new(),
+            profile: None,
+            layer: KeycontrolLayer::Base,
+            usage: 0x04,
+        };
+        let actions = plain_actions(Category::Mouse, &Target::Key(binding));
+        assert!(actions.contains(&RemapAction::GShiftHold));
+        let is_gesture = |a: &RemapAction| matches!(a, RemapAction::Gesture { .. });
+        assert!(!actions.iter().any(is_gesture));
+    }
 }

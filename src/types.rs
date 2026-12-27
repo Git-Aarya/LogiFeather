@@ -349,9 +349,12 @@ pub struct HapticState {
 pub enum HapticEvent {
     RingHover,
     RingSelect,
+    FolderOpen,
+    DialNotch,
     DpiChange,
     HostSwitch,
     SmartShiftToggle,
+    SmartActionDone,
     LowBattery,
 }
 
@@ -377,9 +380,12 @@ impl Default for HapticTrigger {
 pub struct HapticTriggerConfig {
     pub ring_hover: HapticTrigger,
     pub ring_select: HapticTrigger,
+    pub folder_open: HapticTrigger,
+    pub dial_notch: HapticTrigger,
     pub dpi_change: HapticTrigger,
     pub host_switch: HapticTrigger,
     pub smartshift_toggle: HapticTrigger,
+    pub smart_action_done: HapticTrigger,
     pub low_battery: HapticTrigger,
 }
 
@@ -390,9 +396,12 @@ impl Default for HapticTriggerConfig {
         Self {
             ring_hover: trigger(true, SubtleCollision),
             ring_select: trigger(true, SharpStateChange),
+            folder_open: trigger(true, DampStateChange),
+            dial_notch: trigger(true, WhisperCollision),
             dpi_change: trigger(false, SharpCollision),
             host_switch: trigger(false, Completed),
             smartshift_toggle: trigger(false, DampStateChange),
+            smart_action_done: trigger(true, Completed),
             low_battery: trigger(false, AngryAlert),
         }
     }
@@ -404,9 +413,12 @@ impl HapticTriggerConfig {
         let trigger = match event {
             HapticEvent::RingHover => self.ring_hover,
             HapticEvent::RingSelect => self.ring_select,
+            HapticEvent::FolderOpen => self.folder_open,
+            HapticEvent::DialNotch => self.dial_notch,
             HapticEvent::DpiChange => self.dpi_change,
             HapticEvent::HostSwitch => self.host_switch,
             HapticEvent::SmartShiftToggle => self.smartshift_toggle,
+            HapticEvent::SmartActionDone => self.smart_action_done,
             HapticEvent::LowBattery => self.low_battery,
         };
         trigger.enabled.then_some(trigger.waveform)
@@ -423,10 +435,16 @@ pub enum RgbEffectKind {
     Cycle,
     Wave,
     Ripple,
+    Starlight,
+    EchoPress,
     /// Individually painted keys; colors travel in `HardwareCommand::SetPerKeyLighting`.
     PerKey,
     /// Host-driven colors sampled from the screen until another effect is set.
     ScreenSampler,
+    /// Host-driven colors reacting to Windows WASAPI loopback audio.
+    AudioVisualizer,
+    /// Multi-frame host-driven key animation sequence.
+    CustomAnimation,
 }
 
 impl RgbEffectKind {
@@ -437,6 +455,9 @@ impl RgbEffectKind {
             Self::Breathing,
             Self::Cycle,
             Self::Wave,
+            Self::Ripple,
+            Self::Starlight,
+            Self::EchoPress,
             Self::Off,
         ]
     }
@@ -446,11 +467,178 @@ impl RgbEffectKind {
             Self::Off => "Off",
             Self::Static => "Static",
             Self::Breathing => "Breathing",
-            Self::Cycle => "Cycle",
-            Self::Wave => "Wave",
+            Self::Cycle => "Color Cycle",
+            Self::Wave => "Color Wave",
             Self::Ripple => "Ripple",
-            Self::PerKey => "Per-Key",
+            Self::Starlight => "Starlight",
+            Self::EchoPress => "Echo Press",
+            Self::PerKey => "Freestyle (Per-Key)",
             Self::ScreenSampler => "Screen Sampler",
+            Self::AudioVisualizer => "Audio Visualizer",
+            Self::CustomAnimation => "Animations",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioVizMode {
+    #[default]
+    SpectrumWave,
+    BassPulse,
+    ReactiveBars,
+}
+
+impl AudioVizMode {
+    pub fn all() -> &'static [AudioVizMode] {
+        &[Self::SpectrumWave, Self::BassPulse, Self::ReactiveBars]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SpectrumWave => "Spectrum Wave",
+            Self::BassPulse => "Bass Pulse",
+            Self::ReactiveBars => "Reactive Bars",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioVisualizerConfig {
+    pub mode: AudioVizMode,
+    pub primary_rgb: [u8; 3],
+    pub secondary_rgb: [u8; 3],
+    /// Sensitivity percentage 10..=200.
+    pub sensitivity: u8,
+}
+
+impl Default for AudioVisualizerConfig {
+    fn default() -> Self {
+        Self {
+            mode: AudioVizMode::SpectrumWave,
+            primary_rgb: [0x00, 0x47, 0xFF],
+            secondary_rgb: [0x5B, 0x8C, 0xFF],
+            sensitivity: 100,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RgbAnimationFrame {
+    pub duration_ms: u16,
+    pub base_rgb: [u8; 3],
+    pub keys: PerKeyColors,
+}
+
+impl Default for RgbAnimationFrame {
+    fn default() -> Self {
+        Self {
+            duration_ms: 350,
+            base_rgb: [0x00, 0x1A, 0x66],
+            keys: PerKeyColors::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RgbAnimation {
+    pub name: String,
+    pub loop_frames: bool,
+    pub frames: Vec<RgbAnimationFrame>,
+}
+
+impl Default for RgbAnimation {
+    fn default() -> Self {
+        Self {
+            name: "Custom Wave".to_string(),
+            loop_frames: true,
+            frames: vec![
+                RgbAnimationFrame {
+                    duration_ms: 400,
+                    base_rgb: [0x00, 0x47, 0xFF],
+                    keys: PerKeyColors::default(),
+                },
+                RgbAnimationFrame {
+                    duration_ms: 400,
+                    base_rgb: [0x5B, 0x8C, 0xFF],
+                    keys: PerKeyColors::default(),
+                },
+            ],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PowerPerformanceMode {
+    #[default]
+    Performance,
+    Endurance,
+}
+
+impl PowerPerformanceMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Performance => "HI (Performance)",
+            Self::Endurance => "LO (Endurance)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeycontrolLayer {
+    #[default]
+    Base,
+    GShift,
+    ShiftMod,
+    CtrlMod,
+    AltMod,
+    Layer2,
+}
+
+impl KeycontrolLayer {
+    pub fn all() -> &'static [KeycontrolLayer] {
+        &[
+            Self::Base,
+            Self::GShift,
+            Self::Layer2,
+            Self::ShiftMod,
+            Self::CtrlMod,
+            Self::AltMod,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Base => "Base",
+            Self::GShift => "G-Shift",
+            Self::ShiftMod => "Shift + Key",
+            Self::CtrlMod => "Ctrl + Key",
+            Self::AltMod => "Alt + Key",
+            Self::Layer2 => "Layer 2",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KeycontrolEntry {
+    /// HID keyboard usage ID (0x04 = A .. 0x65 = App).
+    pub usage: u8,
+    pub layer: KeycontrolLayer,
+    pub action: RemapAction,
+}
+
+impl Default for KeycontrolEntry {
+    fn default() -> Self {
+        Self {
+            usage: 0x04,
+            layer: KeycontrolLayer::Base,
+            action: RemapAction::Passthrough,
         }
     }
 }
@@ -854,6 +1042,76 @@ pub struct DeviceSnapshot {
 }
 
 impl DeviceSnapshot {
+    pub fn is_mouse(&self) -> bool {
+        matches!(
+            self.kind,
+            DeviceKind::Mouse | DeviceKind::Trackball | DeviceKind::Touchpad
+        )
+    }
+
+    pub fn is_keyboard(&self) -> bool {
+        matches!(self.kind, DeviceKind::Keyboard | DeviceKind::Numpad)
+    }
+
+    pub fn is_mx_series(&self) -> bool {
+        let lower = self.name.to_ascii_lowercase();
+        lower.contains("mx ")
+            || lower.contains("ergo")
+            || lower.contains("lift")
+            || lower.contains("craft")
+            || self.haptic.is_some()
+            || self.smartshift.is_some()
+            || self.thumbwheel.is_some()
+    }
+
+    /// True when the device has pointer sensitivity, scroll wheel, or polling controls.
+    pub fn supports_sensitivity(&self) -> bool {
+        self.is_mouse()
+            || self.dpi.is_some()
+            || self.report_rate.is_some()
+            || self.smartshift.is_some()
+            || self.hires_scroll.is_some()
+            || self.thumbwheel.is_some()
+    }
+
+    /// True when the device should show the Actions Ring page. Keyboards never show it;
+    /// productivity mice always show it, and gaming mice show it when `allow_all_mice` is true.
+    pub fn supports_actions_ring(&self, allow_all_mice: bool) -> bool {
+        if !self.is_mouse() {
+            return false;
+        }
+        allow_all_mice || self.is_mx_series()
+    }
+
+    pub fn supports_haptics(&self) -> bool {
+        self.haptic.as_ref().is_some_and(|h| h.supported)
+    }
+
+    pub fn supports_lighting(&self) -> bool {
+        self.lighting.is_some() || self.per_key_lighting.is_some()
+    }
+
+    pub fn supports_onboard_memory(&self) -> bool {
+        self.onboard_profiles.is_some() || self.onboard_memory.is_some()
+    }
+
+    pub fn supports_keycontrol(&self) -> bool {
+        self.is_keyboard()
+    }
+
+    pub fn supports_game_mode(&self) -> bool {
+        self.disabled_keys.is_some()
+            || self
+                .keyboard_features
+                .as_ref()
+                .and_then(|k| k.game_mode_enabled)
+                .is_some()
+    }
+
+    pub fn supports_easy_switch(&self) -> bool {
+        self.host_switch.as_ref().is_some_and(|h| h.num_hosts > 1)
+    }
+
     /// Shows the result of `command` before the device has confirmed it. Commands for other
     /// devices and commands whose result cannot be predicted change nothing.
     pub fn expect(&mut self, command: &HardwareCommand) {
@@ -916,6 +1174,18 @@ impl DeviceSnapshot {
                     keys.colors = Some(colors.clone());
                 }
             }
+            SetAudioVisualizer { device_id, brightness, .. } if device_id == own => {
+                if let Some(lighting) = &mut self.lighting {
+                    lighting.effect = RgbEffectKind::AudioVisualizer;
+                    lighting.brightness = *brightness;
+                }
+            }
+            SetCustomAnimation { device_id, brightness, .. } if device_id == own => {
+                if let Some(lighting) = &mut self.lighting {
+                    lighting.effect = RgbEffectKind::CustomAnimation;
+                    lighting.brightness = *brightness;
+                }
+            }
             SetSensorSettings { device_id, settings } if device_id == own => {
                 self.sensor = Some(settings.clone());
             }
@@ -960,6 +1230,7 @@ pub enum LogicalTrigger {
     DpiButton,
     HidppCid(u16),
     GKey(u8),
+    KeyboardKey(u8),
 }
 
 impl LogicalTrigger {
@@ -991,6 +1262,7 @@ impl LogicalTrigger {
             Self::DpiButton => "DPI Cycle Button",
             Self::HidppCid(_) => "Custom HID++ Control",
             Self::GKey(_) => "Programmable G-Key",
+            Self::KeyboardKey(_) => "Keyboard Key (KEYCONTROL)",
         }
     }
 }
@@ -1350,6 +1622,23 @@ pub enum SmartActionStep {
     },
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "trigger", rename_all = "snake_case")]
+pub enum SmartActionTrigger {
+    #[default]
+    Manual,
+    /// Runs automatically when this executable gains foreground focus.
+    OnAppFocus {
+        exe: String,
+    },
+    /// Runs when this global keyboard shortcut is pressed.
+    Hotkey {
+        #[serde(default)]
+        modifiers: Vec<KeyMod>,
+        key: String,
+    },
+}
+
 /// Reusable action list, referenced from bindings through `RemapAction::SmartAction`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1358,9 +1647,259 @@ pub struct SmartAction {
     pub name: String,
     pub category: String,
     pub repeat_mode: MacroRepeatMode,
+    pub trigger: SmartActionTrigger,
     pub steps: Vec<SmartActionStep>,
     /// Only used by `MacroRepeatMode::Sequence`.
     pub on_release_steps: Vec<SmartActionStep>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RingTriggerMode {
+    TapToggle,
+    HoldFlick,
+    #[default]
+    Both,
+}
+
+impl RingTriggerMode {
+    pub fn all() -> &'static [RingTriggerMode] {
+        &[Self::Both, Self::TapToggle, Self::HoldFlick]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TapToggle => "Tap to Toggle",
+            Self::HoldFlick => "Hold & Flick",
+            Self::Both => "Smart (Tap or Hold-Flick)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RingDialKind {
+    Volume,
+    Brightness,
+    Zoom,
+    TimelineScrub,
+    BrushSize,
+    HorizontalScroll,
+}
+
+impl RingDialKind {
+    pub fn all() -> &'static [RingDialKind] {
+        &[
+            Self::Volume,
+            Self::Brightness,
+            Self::Zoom,
+            Self::TimelineScrub,
+            Self::BrushSize,
+            Self::HorizontalScroll,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Volume => "Volume Dial",
+            Self::Brightness => "Brightness Dial",
+            Self::Zoom => "Zoom Dial",
+            Self::TimelineScrub => "Timeline Scrub",
+            Self::BrushSize => "Brush Size Dial",
+            Self::HorizontalScroll => "Horizontal Scroll",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginAction {
+    // Windows System & Utilities
+    ToggleMicMute,
+    Dictation,
+    Calculator,
+    WindowsSettings,
+    NewVirtualDesktop,
+    CloseVirtualDesktop,
+    FileExplorer,
+    NotificationCenter,
+    // Browser (Chrome / Edge / Brave)
+    BrowserNewTab,
+    BrowserReopenTab,
+    BrowserIncognito,
+    BrowserFind,
+    BrowserDevTools,
+    BrowserBookmark,
+    BrowserReload,
+    BrowserZoomReset,
+    // Code Editors (VS Code / Cursor / IDEs)
+    VscodeCommandPalette,
+    VscodeQuickOpen,
+    VscodeToggleTerminal,
+    VscodeFormatDoc,
+    VscodeFindInFiles,
+    VscodeToggleSidebar,
+    VscodeSplitEditor,
+    VscodeCommentLine,
+    VscodeGoToDef,
+    // Creative (Photoshop / Premiere / Resolve)
+    PhotoshopBrushUp,
+    PhotoshopBrushDown,
+    PhotoshopNewLayer,
+    PhotoshopMergeVisible,
+    PhotoshopZoomFit,
+    PhotoshopDeselect,
+    PhotoshopCrop,
+    PhotoshopExport,
+    PremiereRazor,
+    PremiereRippleDelete,
+    PremiereAddMarker,
+    PremiereFrameBack,
+    PremiereFrameForward,
+    // Conferencing (Zoom / Teams / Discord)
+    ZoomToggleMute,
+    ZoomToggleVideo,
+    ZoomShareScreen,
+    ZoomRaiseHand,
+    TeamsToggleMute,
+    TeamsToggleVideo,
+    DiscordToggleMute,
+    DiscordToggleDeafen,
+    // Office (Excel / PowerPoint / Word)
+    ExcelAutoSum,
+    ExcelFilterToggle,
+    ExcelInsertRow,
+    PptStartSlideShow,
+    PptNextSlide,
+    PptPrevSlide,
+    // Media & Prompt
+    SpotifyLike,
+    SpotifyShuffle,
+    SpotifyRepeat,
+    #[serde(rename = "open_ai_prompt")]
+    PromptBuilder,
+}
+
+impl PluginAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ToggleMicMute => "Mute Microphone",
+            Self::Dictation => "Voice Dictation",
+            Self::Calculator => "Calculator",
+            Self::WindowsSettings => "Windows Settings",
+            Self::NewVirtualDesktop => "New Desktop",
+            Self::CloseVirtualDesktop => "Close Desktop",
+            Self::FileExplorer => "File Explorer",
+            Self::NotificationCenter => "Notifications",
+            Self::BrowserNewTab => "New Tab",
+            Self::BrowserReopenTab => "Reopen Closed Tab",
+            Self::BrowserIncognito => "Private Window",
+            Self::BrowserFind => "Find in Page",
+            Self::BrowserDevTools => "DevTools",
+            Self::BrowserBookmark => "Bookmark Page",
+            Self::BrowserReload => "Reload Page",
+            Self::BrowserZoomReset => "Reset Zoom",
+            Self::VscodeCommandPalette => "Command Palette",
+            Self::VscodeQuickOpen => "Quick Open File",
+            Self::VscodeToggleTerminal => "Toggle Terminal",
+            Self::VscodeFormatDoc => "Format Document",
+            Self::VscodeFindInFiles => "Search Workspace",
+            Self::VscodeToggleSidebar => "Toggle Sidebar",
+            Self::VscodeSplitEditor => "Split Editor",
+            Self::VscodeCommentLine => "Toggle Comment",
+            Self::VscodeGoToDef => "Go to Definition",
+            Self::PhotoshopBrushUp => "Brush Larger",
+            Self::PhotoshopBrushDown => "Brush Smaller",
+            Self::PhotoshopNewLayer => "New Layer",
+            Self::PhotoshopMergeVisible => "Merge Visible",
+            Self::PhotoshopZoomFit => "Fit to Screen",
+            Self::PhotoshopDeselect => "Deselect",
+            Self::PhotoshopCrop => "Crop Tool",
+            Self::PhotoshopExport => "Quick Export",
+            Self::PremiereRazor => "Razor Cut",
+            Self::PremiereRippleDelete => "Ripple Delete",
+            Self::PremiereAddMarker => "Add Marker",
+            Self::PremiereFrameBack => "Step Back 1 Frame",
+            Self::PremiereFrameForward => "Step Forward 1 Frame",
+            Self::ZoomToggleMute => "Zoom: Mute Mic",
+            Self::ZoomToggleVideo => "Zoom: Camera",
+            Self::ZoomShareScreen => "Zoom: Share Screen",
+            Self::ZoomRaiseHand => "Zoom: Raise Hand",
+            Self::TeamsToggleMute => "Teams: Mute Mic",
+            Self::TeamsToggleVideo => "Teams: Camera",
+            Self::DiscordToggleMute => "Discord: Mute",
+            Self::DiscordToggleDeafen => "Discord: Deafen",
+            Self::ExcelAutoSum => "Excel: AutoSum",
+            Self::ExcelFilterToggle => "Excel: Filter",
+            Self::ExcelInsertRow => "Excel: Insert Row",
+            Self::PptStartSlideShow => "Slides: Present",
+            Self::PptNextSlide => "Slides: Next",
+            Self::PptPrevSlide => "Slides: Previous",
+            Self::SpotifyLike => "Spotify: Like",
+            Self::SpotifyShuffle => "Spotify: Shuffle",
+            Self::SpotifyRepeat => "Spotify: Repeat",
+            Self::PromptBuilder => "Prompt Builder",
+        }
+    }
+
+    pub fn category(self) -> &'static str {
+        match self {
+            Self::ToggleMicMute
+            | Self::Dictation
+            | Self::Calculator
+            | Self::WindowsSettings
+            | Self::NewVirtualDesktop
+            | Self::CloseVirtualDesktop
+            | Self::FileExplorer
+            | Self::NotificationCenter => "Windows",
+            Self::BrowserNewTab
+            | Self::BrowserReopenTab
+            | Self::BrowserIncognito
+            | Self::BrowserFind
+            | Self::BrowserDevTools
+            | Self::BrowserBookmark
+            | Self::BrowserReload
+            | Self::BrowserZoomReset => "Browser",
+            Self::VscodeCommandPalette
+            | Self::VscodeQuickOpen
+            | Self::VscodeToggleTerminal
+            | Self::VscodeFormatDoc
+            | Self::VscodeFindInFiles
+            | Self::VscodeToggleSidebar
+            | Self::VscodeSplitEditor
+            | Self::VscodeCommentLine
+            | Self::VscodeGoToDef => "VS Code",
+            Self::PhotoshopBrushUp
+            | Self::PhotoshopBrushDown
+            | Self::PhotoshopNewLayer
+            | Self::PhotoshopMergeVisible
+            | Self::PhotoshopZoomFit
+            | Self::PhotoshopDeselect
+            | Self::PhotoshopCrop
+            | Self::PhotoshopExport => "Photoshop",
+            Self::PremiereRazor
+            | Self::PremiereRippleDelete
+            | Self::PremiereAddMarker
+            | Self::PremiereFrameBack
+            | Self::PremiereFrameForward => "Premiere",
+            Self::ZoomToggleMute
+            | Self::ZoomToggleVideo
+            | Self::ZoomShareScreen
+            | Self::ZoomRaiseHand
+            | Self::TeamsToggleMute
+            | Self::TeamsToggleVideo
+            | Self::DiscordToggleMute
+            | Self::DiscordToggleDeafen => "Meetings",
+            Self::ExcelAutoSum
+            | Self::ExcelFilterToggle
+            | Self::ExcelInsertRow
+            | Self::PptStartSlideShow
+            | Self::PptNextSlide
+            | Self::PptPrevSlide => "Office",
+            Self::SpotifyLike | Self::SpotifyShuffle | Self::SpotifyRepeat => "Spotify",
+            Self::PromptBuilder => "Quick Tools",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1422,6 +1961,18 @@ pub enum RemapAction {
     HapticTest {
         waveform: HapticWaveform,
     },
+    Plugin {
+        action: PluginAction,
+    },
+    ToggleMicMute,
+    SwitchKeyLayer {
+        /// 0 = Base, 1 = Layer 2.
+        layer: u8,
+    },
+    RingDial {
+        dial: RingDialKind,
+        step: i8,
+    },
 }
 
 fn default_gesture_threshold() -> i32 {
@@ -1475,9 +2026,22 @@ impl RemapAction {
             }
             Self::ToggleGameMode => "Toggle Game Mode".to_string(),
             Self::HapticTest { waveform } => format!("Haptic: {}", waveform.label()),
+            Self::Plugin { action } => action.label().to_string(),
+            Self::ToggleMicMute => "Mute Microphone".to_string(),
+            Self::SwitchKeyLayer { layer } => {
+                if *layer == 0 {
+                    "Key Layer: Base".to_string()
+                } else {
+                    format!("Key Layer {}", u16::from(*layer) + 1)
+                }
+            }
+            Self::RingDial { dial, .. } => dial.label().to_string(),
         }
     }
 }
+
+pub const MAX_RING_ROOT_BUBBLES: usize = 8;
+pub const MAX_RING_FOLDER_BUBBLES: usize = 9;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionsRingSlice {
@@ -1486,9 +2050,15 @@ pub struct ActionsRingSlice {
     /// Icon name; empty selects one from `action`.
     #[serde(default)]
     pub icon: String,
+    /// Optional custom accent tint for this bubble.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent_rgb: Option<[u8; 3]>,
+    /// When set, scrolling the wheel while hovering this bubble adjusts a live dial without closing the ring.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dial: Option<RingDialKind>,
     /// Ignored while `folder_children` is not empty.
     pub action: RemapAction,
-    /// When not empty, the bubble opens a nested ring with these entries.
+    /// When not empty, the bubble opens a nested ring with up to 9 sub-bubbles.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub folder_children: Vec<ActionsRingSlice>,
 }
@@ -1496,6 +2066,10 @@ pub struct ActionsRingSlice {
 impl ActionsRingSlice {
     pub fn is_folder(&self) -> bool {
         !self.folder_children.is_empty()
+    }
+
+    pub fn is_dial(&self) -> bool {
+        self.dial.is_some()
     }
 }
 
@@ -1712,6 +2286,20 @@ pub enum HardwareCommand {
     UnpairSlot {
         receiver_id: String,
         slot: u8,
+    },
+    SetAudioVisualizer {
+        device_id: String,
+        config: AudioVisualizerConfig,
+        brightness: u8,
+    },
+    SetCustomAnimation {
+        device_id: String,
+        animation: RgbAnimation,
+        brightness: u8,
+    },
+    SetPowerMode {
+        device_id: String,
+        mode: PowerPerformanceMode,
     },
     Shutdown,
 }

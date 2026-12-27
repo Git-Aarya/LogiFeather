@@ -78,6 +78,75 @@ pub fn smart_action_presets() -> Vec<SmartAction> {
     };
     vec![
         preset(
+            "meeting-ready",
+            "Meeting Ready",
+            "Productivity",
+            vec![
+                LaunchApp {
+                    program: "ms-teams.exe".into(),
+                    args: vec![],
+                },
+                LightingPreset {
+                    effect: RgbEffectKind::Static,
+                    rgb: [220, 235, 255],
+                    brightness: 50,
+                },
+            ],
+        ),
+        preset(
+            "coding-setup",
+            "Coding Setup",
+            "Development",
+            vec![
+                LaunchApp {
+                    program: "code".into(),
+                    args: vec![],
+                },
+                LaunchApp {
+                    program: "wt.exe".into(),
+                    args: vec![],
+                },
+            ],
+        ),
+        preset(
+            "gaming-mode",
+            "Gaming Mode",
+            "Gaming",
+            vec![
+                LightingPreset {
+                    effect: RgbEffectKind::Breathing,
+                    rgb: [255, 55, 25],
+                    brightness: 75,
+                },
+                HapticPulse {
+                    waveform: HapticWaveform::Completed,
+                },
+            ],
+        ),
+        preset(
+            "window-tidy",
+            "Window Tidy",
+            "Productivity",
+            vec![
+                System {
+                    action: SysAction::SnapWindowLeft,
+                },
+                DelayMs { ms: 200 },
+                chord(&[], "Esc"),
+            ],
+        ),
+        preset(
+            "creative-export",
+            "Creative Export",
+            "Editing",
+            vec![
+                chord(&[KeyMod::Ctrl, KeyMod::Shift, KeyMod::Alt], "W"),
+                HapticPulse {
+                    waveform: HapticWaveform::Completed,
+                },
+            ],
+        ),
+        preset(
             "focus-work",
             "Focus Work Mode",
             "Productivity",

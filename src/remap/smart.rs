@@ -141,6 +141,9 @@ pub(super) fn start(shared: &Arc<Shared>, source: Option<Source>, mut action: Sm
         let (shared, key) = (shared.clone(), key.clone());
         move || {
             run(&action, &signal, &mut Live(&shared));
+            if !signal.reached(Phase::Cancelled) {
+                executor::haptic(&shared, crate::types::HapticEvent::SmartActionDone);
+            }
             shared.runs.finish(&key);
         }
     };

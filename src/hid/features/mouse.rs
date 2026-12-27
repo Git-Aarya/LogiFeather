@@ -321,6 +321,24 @@ pub fn query_report_rate(
     None
 }
 
+pub fn power_rate(mode: crate::types::PowerPerformanceMode, rates: &[u16]) -> Option<u16> {
+    use crate::types::PowerPerformanceMode::*;
+    match mode {
+        Performance if rates.contains(&1000) => Some(1000),
+        Performance => rates.iter().copied().max(),
+        Endurance => rates.contains(&125).then_some(125),
+    }
+}
+
+#[test]
+fn power_rates_respect_advertised_capabilities() {
+    use crate::types::PowerPerformanceMode::*;
+    assert_eq!(power_rate(Performance, &[125, 1000, 4000]), Some(1000));
+    assert_eq!(power_rate(Performance, &[125, 500]), Some(500));
+    assert_eq!(power_rate(Endurance, &[500, 125]), Some(125));
+    assert_eq!(power_rate(Endurance, &[500]), None);
+}
+
 pub fn set_report_rate(
     ch: &mut dyn HidppChannel,
     cache: &mut FeatureCache,

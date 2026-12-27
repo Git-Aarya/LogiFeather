@@ -31,11 +31,11 @@ use logifeather::remap::{RemapEngine, RemapUiEvent};
 use logifeather::startup::{is_registered_for_startup, set_registered_for_startup};
 use logifeather::types::{
     ActionsRingSlice, DeviceEvent, DeviceSnapshot, HapticEvent, HardwareCommand, ReceiverInfo,
-    RgbEffectKind,
+    RemapAction, RgbEffectKind, RingTriggerMode,
 };
 use logifeather::ui::actions_ring::{
-    ActionsRingOverlay, WM_ACTIONS_RING_CLOSED, WM_ACTIONS_RING_HOVER_TICK,
-    WM_ACTIONS_RING_SELECTED,
+    ActionsRingOverlay, WM_ACTIONS_RING_CLOSED, WM_ACTIONS_RING_DIAL_STEP,
+    WM_ACTIONS_RING_FOLDER_OPEN, WM_ACTIONS_RING_HOVER_TICK, WM_ACTIONS_RING_SELECTED,
 };
 use logifeather::ui::system::{run_file_picker, PICK_FILE_ARG};
 use logifeather::ui::theme::{current_memory_stats_mb, trim_working_set_to_tray};
@@ -479,6 +479,13 @@ impl AppController {
     /// Runs a command and stores its settings. Lighting goes to every device while it is synced.
     fn save_hardware(&mut self, device_id: &str, command: HardwareCommand) {
         let command = match command {
+            // These carry more than an effect, so every device gets a command of its own.
+            HardwareCommand::SetAudioVisualizer { .. }
+            | HardwareCommand::SetCustomAnimation { .. }
+                if self.config.general.lightsync_sync_all =>
+            {
+                return self.save_on_lit_devices(command);
+            }
             HardwareCommand::SetLighting {
                 effect,
                 rgb,
@@ -497,6 +504,23 @@ impl AppController {
         };
         self.remember(device_id, &command);
         self.hid_worker.send(command);
+    }
+
+    /// Stores a lighting command for every device with lighting and runs it on those in reach.
+    fn save_on_lit_devices(&mut self, mut command: HardwareCommand) {
+        let lit = self.snapshots.iter().filter(|d| d.lighting.is_some());
+        let devices: Vec<_> = lit.map(|d| (d.id.clone(), d.online)).collect();
+        for (id, online) in devices {
+            if let HardwareCommand::SetAudioVisualizer { device_id, .. }
+            | HardwareCommand::SetCustomAnimation { device_id, .. } = &mut command
+            {
+                device_id.clone_from(&id);
+            }
+            self.remember(&id, &command);
+            if online {
+                self.hid_worker.send(command.clone());
+            }
+        }
     }
 
     fn remember(&mut self, device_id: &str, command: &HardwareCommand) {
@@ -690,15 +714,48 @@ impl AppController {
         }
     }
 
+    /// Plays feedback for the ring unless it is turned off for the ring as a whole.
+    fn ring_haptic(&self, event: HapticEvent) {
+        if self.config.general.actions_ring_haptic {
+            self.remap_engine.haptic(event);
+        }
+    }
+
+    /// The button that opened the ring was let go.
+    fn on_ring_trigger_released(&mut self) {
+        let mode = self.config.general.ring_trigger_mode;
+        // A preview is opened with a click, so no button belongs to it.
+        if self.ring_is_preview || mode == RingTriggerMode::TapToggle {
+            return;
+        }
+        let Some(ring) = &mut self.actions_ring else {
+            return;
+        };
+        // In the smart mode a ring that nothing was chosen from stays open for a click.
+        if !ring.release_trigger() && mode == RingTriggerMode::HoldFlick {
+            self.close_ring();
+        }
+    }
+
+    fn on_ring_dial(&mut self) {
+        let step = self.actions_ring.as_mut().and_then(|r| r.take_dial_step());
+        let Some((dial, step)) = step else {
+            return;
+        };
+        self.ring_haptic(HapticEvent::DialNotch);
+        if !self.ring_is_preview {
+            self.remap_engine
+                .execute_action(&RemapAction::RingDial { dial, step });
+        }
+    }
+
     fn on_ring_selected(&mut self) {
         let chosen = self.actions_ring.as_mut().and_then(|r| r.take_choice());
         self.close_ring();
         let Some(bubble) = chosen else {
             return;
         };
-        if self.config.general.actions_ring_haptic {
-            self.remap_engine.haptic(HapticEvent::RingSelect);
-        }
+        self.ring_haptic(HapticEvent::RingSelect);
         if self.ring_is_preview {
             self.set_banner(format!("Preview only: {}", bubble.label));
             self.sync_ui();
@@ -810,6 +867,7 @@ impl AppController {
                     center_y,
                     foreground_exe,
                 } => self.toggle_ring((center_x, center_y), foreground_exe.as_deref()),
+                RemapUiEvent::ReleaseActionsRingTrigger => self.on_ring_trigger_released(),
                 RemapUiEvent::HardwareAction(cmd) => {
                     if let HardwareCommand::SetLighting { device_id, .. } = &cmd {
                         self.remember(&device_id.clone(), &cmd);
@@ -996,21 +1054,22 @@ unsafe extern "system" fn controller_wnd_proc(
             LRESULT(0)
         }
         WM_ACTIONS_RING_HOVER_TICK => {
-            let ctrl = &mut *ptr;
-            if ctrl.config.general.actions_ring_haptic {
-                ctrl.remap_engine.haptic(HapticEvent::RingHover);
-            }
+            (*ptr).ring_haptic(HapticEvent::RingHover);
             LRESULT(0)
         }
-        WM_ACTIONS_RING_SELECTED | WM_ACTIONS_RING_CLOSED => {
+        WM_ACTIONS_RING_FOLDER_OPEN => {
+            (*ptr).ring_haptic(HapticEvent::FolderOpen);
+            LRESULT(0)
+        }
+        WM_ACTIONS_RING_SELECTED | WM_ACTIONS_RING_CLOSED | WM_ACTIONS_RING_DIAL_STEP => {
             let ctrl = &mut *ptr;
             // The message can come from a ring that was replaced in the meantime.
             let current = ctrl.actions_ring.as_ref().map(|r| r.hwnd().0 as isize);
             if current == Some(lparam.0) {
-                if msg == WM_ACTIONS_RING_SELECTED {
-                    ctrl.on_ring_selected();
-                } else {
-                    ctrl.close_ring();
+                match msg {
+                    WM_ACTIONS_RING_SELECTED => ctrl.on_ring_selected(),
+                    WM_ACTIONS_RING_DIAL_STEP => ctrl.on_ring_dial(),
+                    _ => ctrl.close_ring(),
                 }
             }
             LRESULT(0)

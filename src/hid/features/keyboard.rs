@@ -140,9 +140,15 @@ pub fn set_lighting(
         }
         let candidates: &[u16] = match effect {
             RgbEffectKind::Off => &[0, 1],
-            RgbEffectKind::Static | RgbEffectKind::ScreenSampler | RgbEffectKind::PerKey => &[1],
+            RgbEffectKind::Static
+            | RgbEffectKind::ScreenSampler
+            | RgbEffectKind::PerKey
+            | RgbEffectKind::AudioVisualizer
+            | RgbEffectKind::CustomAnimation => &[1],
             RgbEffectKind::Breathing => &[10, 2],
             RgbEffectKind::Ripple => &[11, 23],
+            RgbEffectKind::Starlight => &[7, 10, 2, 1],
+            RgbEffectKind::EchoPress => &[12, 11, 23, 1],
             RgbEffectKind::Cycle => &[3],
             RgbEffectKind::Wave => &[4],
         };
@@ -166,7 +172,7 @@ pub fn set_lighting(
             let mut packet = [0u8; 16];
             packet[0] = zone as u8;
             packet[1] = ordinal as u8;
-            if matches!(id, 1 | 2 | 10 | 11 | 23) && effect != RgbEffectKind::Off {
+            if matches!(id, 1 | 2 | 7 | 10 | 11 | 12 | 23) && effect != RgbEffectKind::Off {
                 packet[2..5].copy_from_slice(&scaled_rgb);
             }
             match id {
@@ -464,23 +470,42 @@ pub fn paint(
     }
     let idx = resolve_feature(ch, cache, KEY_RGB)?;
     let protocol = set_lighting(ch, cache, RgbEffectKind::Static, base, brightness, 5)?;
+    write_keys(ch, cache, idx, keys, colors, base, brightness)?;
+    Ok(protocol)
+}
+
+pub(in crate::hid) fn write_keys(
+    ch: &mut dyn HidppChannel,
+    cache: &mut FeatureCache,
+    idx: u8,
+    keys: &[u8],
+    colors: &PerKeyColors,
+    base: [u8; 3],
+    brightness: u8,
+) -> Result<(), HidppError> {
     for batch in keys.chunks(4) {
-        let mut frame = Vec::with_capacity(16);
-        for key in batch {
-            frame.push(
-                key_zone(*key).ok_or_else(|| HidppError::Io("Unknown lighting usage".into()))?,
-            );
-            frame.extend(
-                colors
+        let mut frame = [0u8; 16];
+        for (led, key) in frame.chunks_exact_mut(4).zip(batch) {
+            led[0] =
+                key_zone(*key).ok_or_else(|| HidppError::Io("Unknown lighting usage".into()))?;
+            led[1..].copy_from_slice(
+                &colors
                     .get(key)
                     .unwrap_or(&base)
                     .map(|x| (x as u16 * brightness.min(100) as u16 / 100) as u8),
             );
         }
-        fap_call(ch, cache, idx, 1, &frame, DEFAULT_TIMEOUT_MS)?;
+        fap_call(
+            ch,
+            cache,
+            idx,
+            1,
+            &frame[..batch.len() * 4],
+            DEFAULT_TIMEOUT_MS,
+        )?;
     }
     fap_call(ch, cache, idx, 7, &[0], DEFAULT_TIMEOUT_MS)?;
-    Ok(protocol)
+    Ok(())
 }
 
 fn mask_keys(mask: u8) -> Vec<u8> {

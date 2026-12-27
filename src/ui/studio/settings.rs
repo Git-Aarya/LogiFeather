@@ -2,9 +2,18 @@
 
 use super::*;
 use crate::flow::generate_pairing_key;
-use crate::types::{FlowConfig, FlowEdge, PairingStatus, ReceiverProtocol};
+use crate::types::{FlowConfig, FlowEdge, PairingStatus, ReceiverProtocol, RingTriggerMode};
 
 const PAIRING_SECS: u8 = 60;
+
+/// Completes a typed web address. `None` for anything that a browser would not open.
+fn web_address(typed: &str) -> Option<String> {
+    let typed = typed.trim();
+    let (scheme, rest) = typed.split_once("://").unwrap_or(("https", typed));
+    let is_web = ["http", "https"].iter().any(|s| scheme.eq_ignore_ascii_case(s));
+    let is_complete = !rest.is_empty() && !rest.contains(char::is_whitespace);
+    (is_web && is_complete).then(|| format!("{}://{rest}", scheme.to_ascii_lowercase()))
+}
 
 impl Studio {
     pub(super) fn settings_page(&mut self, ui: &mut Ui, (x, y, w): At) -> f32 {
@@ -26,6 +35,7 @@ impl Studio {
             });
         }
         columns.place(|at| self.general_card(ui, at));
+        columns.place(|at| self.ring_settings_card(ui, at));
         columns.place(|at| self.flow_card(ui, at));
         columns.place(|at| self.backup_card(ui, at));
         columns.place(|at| self.status_card(ui, at));
@@ -140,6 +150,37 @@ impl Studio {
         if new != now {
             self.edit(move |config| config.general = new);
         }
+        ui.end_card(card)
+    }
+
+    fn ring_settings_card(&mut self, ui: &mut Ui, (x, y, w): At) -> f32 {
+        let config = self.data.config.clone();
+        let general = &config.general;
+        let mut card = ui.card(Id("ring-settings", 0), x, y, w, "Actions Ring & Prompt Builder");
+        let modes = RingTriggerMode::all();
+        let now = general.ring_trigger_mode;
+        let control = ui.label(&mut card, "Ring trigger", "", 176.0);
+        let current = modes.iter().position(|m| *m == now);
+        let names = || modes.iter().map(|m| m.label().to_owned()).collect();
+        let id = Id("ring-trigger", 0);
+        if let Some(i) = ui.select(id, control, now.label(), current, names) {
+            let mode = modes[i];
+            self.edit(move |c| c.general.ring_trigger_mode = mode);
+        }
+        let all_mice = general.actions_ring_all_mice;
+        let sub = "Gaming mice get the Actions Ring page too.";
+        if ui.toggle(&mut card, "Ring on all mice", sub, all_mice) {
+            self.edit(move |c| c.general.actions_ring_all_mice = !all_mice);
+        }
+        let id = Id("prompt-builder", 0);
+        let url = &general.prompt_builder_url;
+        if let Some(typed) = ui.field_row(&mut card, id, "Prompt Builder", url, "https://") {
+            match web_address(&typed) {
+                Some(url) => self.edit(move |c| c.general.prompt_builder_url = url),
+                None => self.notice("Enter a web address, for example https://example.com"),
+            }
+        }
+        ui.note(&mut card, "The action Prompt Builder opens this web address.");
         ui.end_card(card)
     }
 
@@ -277,5 +318,20 @@ impl Studio {
             self.outbox.push(DeckEvent::Quit);
         }
         ui.end_card(card)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::web_address;
+
+    #[test]
+    fn only_web_addresses_are_accepted() {
+        let address = |typed| web_address(typed);
+        assert_eq!(address(" example.com/a "), Some("https://example.com/a".into()));
+        assert_eq!(address("HTTP://localhost:80"), Some("http://localhost:80".into()));
+        for typed in ["", "https://", "file://C:/a.exe", "two words"] {
+            assert_eq!(address(typed), None, "{typed}");
+        }
     }
 }

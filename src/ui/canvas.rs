@@ -434,6 +434,56 @@ impl SoftwareCanvas {
         );
     }
 
+    /// Strokes a circular arc where `start_rad` and `sweep_rad` run clockwise from 12 o'clock.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stroke_arc(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        start_rad: f32,
+        sweep_rad: f32,
+        thickness: f32,
+        color: Rgba,
+    ) {
+        if color.a == 0 || radius <= 0.5 || sweep_rad.abs() < 0.001 {
+            return;
+        }
+        let s = self.scale;
+        let half_t = (thickness * s * 0.5).max(0.6);
+        let pad = half_t.ceil() as i32 + 2;
+        let bounds = RectF::new(cx - radius, cy - radius, cx + radius, cy + radius);
+        let Some((x0, y0, x1, y1)) = self.visible(bounds, pad) else {
+            return;
+        };
+        let (cx_px, cy_px, r_px) = (cx * s, cy * s, radius * s);
+        let alpha = color.a as f32 / 255.0;
+        let tau = std::f32::consts::TAU;
+        let start = start_rad.rem_euclid(tau);
+        let sweep = sweep_rad.abs().min(tau);
+        let stride = self.width_px as usize;
+        let buf = self.pixels();
+        for py in y0..y1 {
+            let dy = py as f32 + 0.5 - cy_px;
+            let base = py as usize * stride;
+            for px in x0..x1 {
+                let dx = px as f32 + 0.5 - cx_px;
+                let dist = dx.hypot(dy);
+                let radial = (dist - r_px).abs() - half_t;
+                if radial > 0.75 {
+                    continue;
+                }
+                let angle = dx.atan2(-dy).rem_euclid(tau);
+                let delta = (angle - start).rem_euclid(tau);
+                if delta > sweep {
+                    continue;
+                }
+                let cov = (0.5 - radial).clamp(0.0, 1.0) * alpha;
+                blend_pixel(&mut buf[base + px as usize], color.r, color.g, color.b, cov);
+            }
+        }
+    }
+
     pub fn draw_line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, color: Rgba) {
         if color.a == 0 {
             return;

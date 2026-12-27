@@ -215,6 +215,36 @@ fn keyboard() -> DeviceSnapshot {
     }
 }
 
+/// A gaming mouse without lighting, haptic feedback or a wheel that changes its mode.
+fn gaming_mouse() -> DeviceSnapshot {
+    let mouse = mouse();
+    let controls = vec![
+        control(0x52, "Middle Button"),
+        control(0x53, "Back"),
+        control(0x56, "Forward"),
+    ];
+    let name = "G305 LIGHTSPEED";
+    DeviceSnapshot {
+        id: "gaming:1".into(),
+        name: name.into(),
+        kind: DeviceKind::Mouse,
+        transport: TransportType::Lightspeed,
+        online: true,
+        battery: mouse.battery,
+        dpi: mouse.dpi,
+        report_rate: Some(ReportRateState {
+            current_hz: 1000,
+            supported_hz: vec![125, 250, 500, 1000],
+            extended: false,
+        }),
+        onboard_profiles: keyboard().onboard_profiles,
+        onboard_memory: keyboard().onboard_memory,
+        silhouette: Some(catalog::silhouette(DeviceKind::Mouse, name, &controls)),
+        controls,
+        ..Default::default()
+    }
+}
+
 fn receivers() -> Vec<ReceiverInfo> {
     let receiver = |id: &str, name: &str, protocol, max_slots, status| ReceiverInfo {
         receiver_id: id.into(),
@@ -311,6 +341,23 @@ fn config() -> AppConfig {
             ..Default::default()
         },
         smart_action_presets().remove(0),
+        SmartAction {
+            id: "action-3".into(),
+            name: "With a program".into(),
+            trigger: SmartActionTrigger::OnAppFocus {
+                exe: "Spotify.exe".into(),
+            },
+            ..Default::default()
+        },
+        SmartAction {
+            id: "action-4".into(),
+            name: "With a shortcut".into(),
+            trigger: SmartActionTrigger::Hotkey {
+                modifiers: vec![KeyMod::Shift],
+                key: "N".into(),
+            },
+            ..Default::default()
+        },
     ];
     let child = config.actions_ring[0].clone();
     config.actions_ring[2].folder_children = vec![child.clone(), child];
@@ -321,12 +368,22 @@ fn config() -> AppConfig {
     let device = config.devices.entry("mouse:1".into()).or_default();
     let key = trigger_to_key(LogicalTrigger::ActionButton);
     device.bindings.insert(key, smart);
+    let entry = |usage, layer, action| KeycontrolEntry {
+        usage,
+        layer,
+        action,
+    };
+    let device = config.devices.entry("keyboard:1".into()).or_default();
+    device.keycontrol = vec![
+        entry(0x04, KeycontrolLayer::Base, RemapAction::OpenActionsRing),
+        entry(0x05, KeycontrolLayer::CtrlMod, RemapAction::ToggleMicMute),
+    ];
     config
 }
 
 fn data() -> DeckData {
     DeckData {
-        snapshots: Rc::new(vec![mouse(), keyboard()]),
+        snapshots: Rc::new(vec![mouse(), keyboard(), gaming_mouse()]),
         config: Rc::new(config()),
         receivers: Rc::new(receivers()),
         startup_registered: true,
@@ -359,8 +416,13 @@ fn settle(studio: &mut Studio, ui: &mut Ui) {
     }
     let mut data = studio.data.clone();
     for event in std::mem::take(&mut studio.outbox) {
-        if let DeckEvent::Edit(change) = event {
-            change(Rc::make_mut(&mut data.config));
+        match event {
+            DeckEvent::Edit(change) => change(Rc::make_mut(&mut data.config)),
+            DeckEvent::SaveHardware(id, command) => {
+                let config = Rc::make_mut(&mut data.config);
+                config.devices.entry(id).or_default().record(&command);
+            }
+            _ => {}
         }
     }
     studio.set_data(data);
@@ -376,15 +438,205 @@ fn snapshot(studio: &mut Studio, ui: &mut Ui, name: &str) {
     ui.cv.save_snapshot(name);
 }
 
-const DEVICES: [&str; 2] = ["mouse:1", "keyboard:1"];
+const DEVICES: [&str; 3] = ["mouse:1", "keyboard:1", "gaming:1"];
+const PAGES: [Page; 9] = [
+    Page::Sensitivity,
+    Page::Assignments,
+    Page::Ring,
+    Page::Haptics,
+    Page::Onboard,
+    Page::Lighting,
+    Page::Smart,
+    Page::Profiles,
+    Page::Settings,
+];
+
+fn pages_of(data: &DeckData, device: &str) -> Vec<Page> {
+    let studio = on_page(data, Page::Settings, device);
+    studio.visible_pages().into_iter().map(|(p, ..)| p).collect()
+}
+
+#[test]
+fn each_device_shows_only_its_own_pages() {
+    use Page::*;
+    let mut data = data();
+    let global = [Smart, Profiles, Settings];
+    let with_global = |own: &[Page]| [own, &global[..]].concat();
+    let keyboard = with_global(&[Assignments, Lighting, Onboard]);
+    assert_eq!(pages_of(&data, "keyboard:1"), keyboard);
+    let productivity = with_global(&[Sensitivity, Assignments, Ring, Haptics]);
+    assert_eq!(pages_of(&data, "mouse:1"), productivity);
+    let gaming = with_global(&[Sensitivity, Assignments, Onboard]);
+    assert_eq!(pages_of(&data, "gaming:1"), gaming);
+
+    // The setting adds the ring to every mouse, but never to a keyboard.
+    let config = Rc::make_mut(&mut data.config);
+    config.general.actions_ring_all_mice = true;
+    let gaming = with_global(&[Sensitivity, Assignments, Onboard, Ring]);
+    assert_eq!(pages_of(&data, "gaming:1"), gaming);
+    assert_eq!(pages_of(&data, "keyboard:1"), keyboard);
+}
+
+#[test]
+fn leaves_pages_that_the_device_does_not_have() {
+    let data = data();
+    let mut studio = Studio::new(data.clone());
+    assert_eq!(studio.page, Page::Sensitivity);
+    studio.open(Page::Ring);
+    studio.scroll = 120.0;
+    studio.select_device("keyboard:1");
+    assert_eq!((studio.page, studio.scroll), (Page::Assignments, 0.0));
+    // A page that both devices have stays open.
+    studio.select_device("mouse:1");
+    assert_eq!(studio.page, Page::Assignments);
+
+    // The device goes away while one of its pages is open.
+    studio.open(Page::Haptics);
+    studio.scroll = 120.0;
+    let mut fewer = data;
+    Rc::make_mut(&mut fewer.snapshots).remove(0);
+    studio.set_data(fewer);
+    assert_eq!((studio.page, studio.scroll), (Page::Assignments, 0.0));
+    // Pages for the whole program do not depend on a device.
+    studio.open(Page::Settings);
+    studio.set_data(DeckData::default());
+    assert_eq!(studio.page, Page::Settings);
+}
+
+/// Finds the area on the page of `start` that does what `hit` looks for.
+fn find_area(ui: &mut Ui, start: impl Fn() -> Studio, hit: impl Fn(&Studio) -> bool) -> RectF {
+    settle(&mut start(), ui);
+    let areas = ui.hot_areas();
+    let found = areas.into_iter().find(|area| {
+        let mut trial = start();
+        // The area before may have opened a menu.
+        ui.close_menu();
+        settle(&mut trial, ui);
+        press(&mut trial, ui, *area);
+        hit(&trial)
+    });
+    found.expect("one of the areas does it")
+}
+
+#[test]
+fn keys_are_assigned_per_layer() {
+    let data = data();
+    let mut ui = Ui::new(canvas(1.0));
+    let start = || {
+        let mut studio = on_page(&data, Page::Assignments, "keyboard:1");
+        studio.layer = KeycontrolLayer::AltMod;
+        studio
+    };
+    let key = find_area(&mut ui, start, |studio| studio.key == Some(0x06));
+    let mut studio = start();
+    settle(&mut studio, &mut ui);
+    press(&mut studio, &mut ui, key);
+    assert_eq!(studio.key, Some(0x06));
+
+    // The picker stores the choice for this key and layer only.
+    let binding = keycontrol::KeyBinding {
+        device_id: "keyboard:1".into(),
+        profile: None,
+        layer: KeycontrolLayer::AltMod,
+        usage: 0x06,
+    };
+    let entries = |studio: &Studio| studio.data.config.devices["keyboard:1"].keycontrol.clone();
+    let before = entries(&studio).len();
+    studio.apply_choice(picker::Target::Key(binding), RemapAction::ToggleMicMute);
+    settle(&mut studio, &mut ui);
+    let stored = entries(&studio);
+    assert_eq!(stored.len(), before + 1);
+    let last = stored.last().unwrap();
+    assert_eq!((last.usage, last.layer), (0x06, KeycontrolLayer::AltMod));
+    assert_eq!(last.action, RemapAction::ToggleMicMute);
+}
+
+#[test]
+fn game_mode_keys_are_chosen_on_the_drawing() {
+    let data = data();
+    let mut ui = Ui::new(canvas(1.0));
+    let start = || {
+        let mut studio = on_page(&data, Page::Assignments, "keyboard:1");
+        studio.picks_game_keys = true;
+        studio
+    };
+    let disabled = |studio: &Studio| {
+        let keyboard = &studio.data.snapshots[1];
+        keyboard.disabled_keys.as_ref().unwrap().disabled.clone()
+    };
+    let key = find_area(&mut ui, start, |studio| disabled(studio).contains(&0x04));
+    let mut studio = start();
+    settle(&mut studio, &mut ui);
+    press(&mut studio, &mut ui, key);
+    assert_eq!(disabled(&studio), [0xE3, 0x65, 0x04]);
+    assert_eq!(studio.key, None);
+    press(&mut studio, &mut ui, key);
+    assert_eq!(disabled(&studio), [0xE3, 0x65]);
+}
+
+#[test]
+fn a_silenced_ring_trigger_turns_ring_haptics_on() {
+    let mut data = data();
+    let config = Rc::make_mut(&mut data.config);
+    config.general.actions_ring_haptic = false;
+    let device = config.devices.entry("mouse:1".into()).or_default();
+    device.haptic_triggers.dial_notch.enabled = false;
+    let mut ui = Ui::new(canvas(1.0));
+    // Low enough to show the switches of the ring.
+    let start = || {
+        let mut studio = on_page(&data, Page::Haptics, "mouse:1");
+        studio.max_scroll = 400.0;
+        studio.scroll = 400.0;
+        studio
+    };
+    let triggers = |studio: &Studio| studio.saved("mouse:1").haptic_triggers;
+    let on = |studio: &Studio| studio.data.config.general.actions_ring_haptic;
+    // The height of the cards is only known after the first frames.
+    settle(&mut start(), &mut ui);
+    find_area(&mut ui, start, |studio| {
+        on(studio) && triggers(studio).dial_notch.enabled
+    });
+}
+
+#[test]
+fn lighting_tabs_start_their_effect() {
+    use lighting::Tab;
+    let data = data();
+    let mut ui = Ui::new(canvas(1.25));
+    let effect = |studio: &Studio| {
+        let shown = studio.data.snapshots[1].lighting.as_ref().unwrap().effect;
+        let saved = studio.data.config.devices["keyboard:1"].lighting_effect;
+        assert_eq!(saved, Some(shown));
+        shown
+    };
+    let mut studio = on_page(&data, Page::Lighting, "keyboard:1");
+    settle(&mut studio, &mut ui);
+    // The first areas after the header and the rail belong to the row of tabs.
+    let row = ui.hot_areas().into_iter().filter(|a| a.left > RAIL_W && a.top > HEADER_H);
+    let tabs: Vec<_> = row.take(5).collect();
+    for (i, expected) in [
+        (2, RgbEffectKind::CustomAnimation),
+        (3, RgbEffectKind::ScreenSampler),
+        (4, RgbEffectKind::AudioVisualizer),
+        (1, RgbEffectKind::PerKey),
+    ] {
+        press(&mut studio, &mut ui, tabs[i]);
+        assert_eq!(effect(&studio), expected);
+        snapshot(&mut studio, &mut ui, &format!("Lighting-{expected:?}"));
+    }
+    // The presets open without a change until one of them is chosen.
+    press(&mut studio, &mut ui, tabs[0]);
+    assert_eq!(studio.lighting_tab, Some(Tab::Presets));
+    assert_eq!(effect(&studio), RgbEffectKind::PerKey);
+}
 
 #[test]
 fn every_page_settles_at_every_scale() {
     let data = data();
     for scale in [0.8, 1.0, 1.25, 2.0] {
         let mut ui = Ui::new(canvas(scale));
-        for (page, title, _) in Page::ALL {
-            for device in DEVICES {
+        for device in DEVICES {
+            for page in pages_of(&data, device) {
                 let mut studio = on_page(&data, page, device);
                 if scale != 1.25 {
                     settle(&mut studio, &mut ui);
@@ -392,7 +644,7 @@ fn every_page_settles_at_every_scale() {
                 }
                 let name = format!("{:?}-{}", page, &device[..5]);
                 snapshot(&mut studio, &mut ui, &name);
-                assert!(!ui.hot_areas().is_empty(), "{title}");
+                assert!(!ui.hot_areas().is_empty(), "{name}");
                 if studio.max_scroll > 0.0 {
                     studio.scroll = studio.max_scroll;
                     snapshot(&mut studio, &mut ui, &format!("{name}-end"));
@@ -426,6 +678,13 @@ fn sheets_menus_and_editors() {
             args: vec!["a b.txt".into()],
         },
         RemapAction::ToggleGameMode,
+        RemapAction::Plugin {
+            action: PluginAction::VscodeQuickOpen,
+        },
+        RemapAction::RingDial {
+            dial: RingDialKind::Zoom,
+            step: 1,
+        },
     ] {
         let mut studio = on_page(&data, Page::Assignments, "mouse:1");
         let target = Target::Control(Binding {
@@ -444,6 +703,17 @@ fn sheets_menus_and_editors() {
     studio.scope = Scope::Profile(0);
     studio.control = Some(LogicalTrigger::ThumbwheelLeft);
     show(&mut studio, "Thumbwheel");
+    let mut studio = on_page(&data, Page::Assignments, "keyboard:1");
+    studio.key = Some(0x05);
+    studio.layer = KeycontrolLayer::CtrlMod;
+    show(&mut studio, "Keycontrol-ctrl");
+    studio.picks_game_keys = true;
+    show(&mut studio, "Keycontrol-game");
+    for id in ["action-3", "action-4"] {
+        let mut studio = on_page(&data, Page::Smart, "mouse:1");
+        studio.smart_id = Some(id.into());
+        show(&mut studio, &format!("Smart-{id}"));
+    }
     let mut studio = on_page(&data, Page::Ring, "mouse:1");
     studio.ring_slot = 2;
     show(&mut studio, "Ring-folder");
@@ -483,7 +753,7 @@ fn pages_without_devices_or_settings() {
             banner: Some("The device did not answer".into()),
             ..Default::default()
         };
-        for (page, ..) in Page::ALL {
+        for page in PAGES {
             let mut studio = on_page(&data, page, "mouse:1");
             settle(&mut studio, &mut ui);
         }
@@ -506,45 +776,51 @@ fn press(studio: &mut Studio, ui: &mut Ui, area: RectF) {
 }
 
 fn click_everything(page: Page) {
-    let data = data();
-    let mut ui = Ui::new(canvas(1.0));
-    for device in DEVICES {
-        let mut offset = 0.0;
-        loop {
-            let start = |ui: &mut Ui| {
-                let mut studio = on_page(&data, page, device);
-                ui.mouse = (-999.0, -999.0);
-                ui.close_menu();
-                settle(&mut studio, ui);
-                studio.scroll = f32::min(offset, studio.max_scroll);
-                settle(&mut studio, ui);
-                studio
-            };
-            let max_scroll = start(&mut ui).max_scroll;
-            for area in ui.hot_areas() {
-                let mut studio = start(&mut ui);
-                press(&mut studio, &mut ui, area);
-                if ui.menu_open() {
-                    // The menu is on top, so its rows are the last areas.
-                    let rows = ui.hot_areas();
-                    let row = rows[rows.len() / 2];
-                    press(&mut studio, &mut ui, row);
-                    assert!(!ui.menu_open());
-                }
-                studio.data.config.export_to(&temp_file()).unwrap();
-            }
-            if offset >= max_scroll {
-                break;
-            }
-            offset += 500.0;
+    std::thread::scope(|scope| {
+        for device in DEVICES {
+            scope.spawn(move || click_device_page(page, device));
         }
-    }
+    });
 }
 
-fn temp_file() -> PathBuf {
-    let thread = std::thread::current();
-    let test = thread.name().unwrap_or_default().replace("::", "-");
-    std::env::temp_dir().join(format!("logifeather-{}-{test}.toml", std::process::id()))
+fn click_device_page(page: Page, device: &str) {
+    let data = data();
+    if !pages_of(&data, device).contains(&page) {
+        return;
+    }
+    let name = format!("logifeather-{}-{page:?}-{}.toml", std::process::id(), &device[..5]);
+    let file = std::env::temp_dir().join(name);
+    let mut ui = Ui::new(canvas(1.0));
+    let mut offset = 0.0;
+    loop {
+        let start = |ui: &mut Ui| {
+            let mut studio = on_page(&data, page, device);
+            ui.mouse = (-999.0, -999.0);
+            ui.close_menu();
+            settle(&mut studio, ui);
+            studio.scroll = f32::min(offset, studio.max_scroll);
+            settle(&mut studio, ui);
+            studio
+        };
+        let max_scroll = start(&mut ui).max_scroll;
+        for area in ui.hot_areas() {
+            let mut studio = start(&mut ui);
+            press(&mut studio, &mut ui, area);
+            if ui.menu_open() {
+                // The menu is on top, so its rows are the last areas.
+                let rows = ui.hot_areas();
+                let row = rows[rows.len() / 2];
+                press(&mut studio, &mut ui, row);
+                assert!(!ui.menu_open());
+            }
+            studio.data.config.export_to(&file).unwrap();
+        }
+        if offset >= max_scroll {
+            break;
+        }
+        offset += 500.0;
+    }
+    let _ = std::fs::remove_file(file);
 }
 
 macro_rules! click_tests {
@@ -552,13 +828,13 @@ macro_rules! click_tests {
         #[test]
         fn $name() {
             click_everything(Page::$page);
-            let _ = std::fs::remove_file(temp_file());
         }
     )*};
 }
 click_tests! {
     click_sensitivity => Sensitivity,
     click_assignments => Assignments,
+    click_haptics => Haptics,
     click_onboard => Onboard,
     click_lighting => Lighting,
     click_smart_actions => Smart,

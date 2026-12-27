@@ -1,4 +1,4 @@
-//! Button assignments on a drawing of the device, with a second G-Shift layer.
+//! Button assignments on a drawing of the mouse, with a second G-Shift layer.
 
 use super::picker::{Picker, Target};
 use super::*;
@@ -6,7 +6,7 @@ use crate::catalog;
 use crate::config::{trigger_to_key, AppProfileRule, Bindings};
 use crate::remap::gesture_preset_action;
 use crate::types::{ControlHotspot, DeviceSilhouette, GesturePreset, SilhouetteKind, ThumbwheelMode};
-use crate::ui::{art, keys};
+use crate::ui::art;
 
 /// Where the action of a control is stored.
 #[derive(Debug, Clone, PartialEq)]
@@ -131,11 +131,10 @@ pub(super) fn silhouette_of(device: &DeviceSnapshot) -> DeviceSilhouette {
     known.unwrap_or_else(|| catalog::silhouette(device.kind, &device.name, &device.controls))
 }
 
-/// HID usage of the function key behind a control ID.
-fn function_key(cid: u16) -> Option<u8> {
-    (0xE0..=0xEB)
-        .contains(&cid)
-        .then(|| 0x3A + (cid - 0xE0) as u8)
+/// What the user asks for next to an action.
+pub(super) enum Press {
+    Change,
+    Reset,
 }
 
 /// The five directions of a gesture, click first.
@@ -162,15 +161,16 @@ impl Studio {
             return self.no_device(ui, (x, y, w));
         };
         let config = self.data.config.clone();
-        let mut y = self.scope_row(ui, &config, (x, y, w));
-        if !config.general.enable_remapping {
-            let mut card = ui.card(Id("remap-off", 0), x, y, w, "");
-            let sub = "Every control works as it does without LogiFeather.";
-            if ui.toggle(&mut card, "Assignments are turned off", sub, false) {
-                self.edit(|c| c.general.enable_remapping = true);
-            }
-            y = ui.end_card(card);
+        if device.supports_keycontrol() {
+            return self.keyboard_page(ui, &config, device, (x, y, w));
         }
+        self.scope_menu(ui, &config, (x, y), true);
+        let layers = RectF::xywh(x + w - 220.0, y, 220.0, 32.0);
+        let options = [("Normal", !self.gshift), ("G-Shift", self.gshift)];
+        if let Some(i) = ui.segmented(layers, &options) {
+            self.gshift = i == 1;
+        }
+        let y = self.remapping_notice(ui, &config, (x, y + 32.0 + GAP, w));
 
         let mut shape = silhouette_of(device);
         shape.hotspots.sort_by(|a, b| a.y.total_cmp(&b.y));
@@ -184,11 +184,7 @@ impl Studio {
         self.control = Some(selected);
 
         let mut card = ui.card(Id("drawing", 0), x, y, w, "");
-        if art::is_keyboard(shape.kind) {
-            self.keyboard_drawing(ui, &mut card, device, &shape);
-        } else {
-            self.mouse_drawing(ui, &mut card, device, &shape);
-        }
+        self.mouse_drawing(ui, &mut card, device, &shape);
         if self.gshift {
             ui.note(
                 &mut card,
@@ -197,41 +193,62 @@ impl Studio {
         }
         let y = ui.end_card(card);
         let hotspot = shape.hotspots.iter().find(|h| h.trigger == selected);
-        self.inspector(ui, device, hotspot.unwrap(), (x, y, w))
+        let binding = self.binding(device, selected, self.gshift);
+        self.inspector(ui, device, hotspot.unwrap(), binding, (x, y, w))
     }
 
-    fn scope_row(&mut self, ui: &mut Ui, config: &AppConfig, (x, y, w): At) -> f32 {
-        let mut names = vec!["This device".to_owned(), "All devices".to_owned()];
-        names.extend(config.app_profiles.iter().map(|p| p.name.clone()));
-        let current = match self.scope {
-            Scope::Device => 0,
-            Scope::Global => 1,
-            Scope::Profile(i) => i + 2,
-        };
+    pub(super) fn remapping_notice(
+        &mut self,
+        ui: &mut Ui,
+        config: &AppConfig,
+        (x, y, w): At,
+    ) -> f32 {
+        if config.general.enable_remapping {
+            return y;
+        }
+        let mut card = ui.card(Id("remap-off", 0), x, y, w, "");
+        let sub = "Every control works as it does without LogiFeather.";
+        if ui.toggle(&mut card, "Assignments are turned off", sub, false) {
+            self.edit(|c| c.general.enable_remapping = true);
+        }
+        ui.end_card(card)
+    }
+
+    /// Menu of the places where assignments can be stored.
+    pub(super) fn scope_menu(
+        &mut self,
+        ui: &mut Ui,
+        config: &AppConfig,
+        (x, y): (f32, f32),
+        with_global: bool,
+    ) {
+        let mut scopes = vec![(Scope::Device, "This device".to_owned())];
+        if with_global {
+            scopes.push((Scope::Global, "All devices".to_owned()));
+        }
+        let profiles = config.app_profiles.iter().enumerate();
+        scopes.extend(profiles.map(|(i, p)| (Scope::Profile(i), p.name.clone())));
+        let current = scopes.iter().position(|(scope, _)| *scope == self.scope);
         let label = RectF::xywh(x + 2.0, y, 76.0, 32.0);
         ui.text(label, "Applies to", F::Small, COLOR_TEXT_TERTIARY, Left);
         let menu = RectF::xywh(x + 74.0, y, 220.0, 32.0);
-        let name = names[current].clone();
-        if let Some(i) = ui.select(Id("scope", 0), menu, &name, Some(current), || names) {
-            self.scope = match i {
-                0 => Scope::Device,
-                1 => Scope::Global,
-                _ => Scope::Profile(i - 2),
-            };
+        let name = &scopes[current.unwrap_or(0)].1;
+        let names = || scopes.iter().map(|(_, name)| name.clone()).collect();
+        if let Some(i) = ui.select(Id("scope", 0), menu, name, current, names) {
+            self.scope = scopes[i].0;
         }
-        let layers = RectF::xywh(x + w - 220.0, y, 220.0, 32.0);
-        let options = [("Normal", !self.gshift), ("G-Shift", self.gshift)];
-        if let Some(i) = ui.segmented(layers, &options) {
-            self.gshift = i == 1;
-        }
-        y + 32.0 + GAP
     }
 
-    fn binding(&self, device: &DeviceSnapshot, trigger: LogicalTrigger) -> Binding {
+    pub(super) fn binding(
+        &self,
+        device: &DeviceSnapshot,
+        trigger: LogicalTrigger,
+        gshift: bool,
+    ) -> Binding {
         Binding {
             device_id: device.id.clone(),
             scope: self.scope,
-            gshift: self.gshift,
+            gshift,
             trigger,
         }
     }
@@ -314,7 +331,7 @@ impl Studio {
         ui.cv.fill_rounded_rect(chip, 10.0, fill);
         let border = if selected { COLOR_ACCENT } else { COLOR_BORDER };
         ui.cv.stroke_rounded_rect(chip, 10.0, 1.2, border);
-        let binding = self.binding(device, hotspot.trigger);
+        let binding = self.binding(device, hotspot.trigger, self.gshift);
         let config = &self.data.config;
         let title = action_label(config, &binding.effective(config));
         let color = if is_reported(device, hotspot.trigger) {
@@ -340,7 +357,7 @@ impl Studio {
         if ui.clicked(RectF::xywh(x - 9.0, y - 9.0, 18.0, 18.0)) {
             self.control = Some(hotspot.trigger);
         }
-        let assigned = self.binding(device, hotspot.trigger);
+        let assigned = self.binding(device, hotspot.trigger, self.gshift);
         let assigned = assigned.effective(&self.data.config) != RemapAction::Passthrough;
         let selected = self.control == Some(hotspot.trigger);
         if selected {
@@ -355,80 +372,24 @@ impl Studio {
         ui.cv.fill_circle(x, y, 4.2, color);
     }
 
-    fn keyboard_drawing(
+    /// Shows an action with buttons to change it, reset it and try it.
+    pub(super) fn action_row(
         &mut self,
         ui: &mut Ui,
         card: &mut Card,
-        device: &DeviceSnapshot,
-        shape: &DeviceSilhouette,
-    ) {
-        let on_key = |usage: u8| {
-            let mut spots = shape.hotspots.iter();
-            spots.find(|h| function_key(h.cid) == Some(usage))
-        };
-        let case = draw_keyboard(ui, shape.kind, (card.x, card.y, card.w), |ui, key, rect| {
-            let Some(hotspot) = on_key(key.usage) else {
-                return (Rgba::hex(0x24272F), COLOR_TEXT_TERTIARY);
-            };
-            if ui.clicked(rect) {
-                self.control = Some(hotspot.trigger);
-            }
-            let binding = self.binding(device, hotspot.trigger);
-            let action = binding.effective(&self.data.config);
-            if self.control == Some(hotspot.trigger) {
-                (COLOR_ACCENT, COLOR_TEXT_PRIMARY)
-            } else if ui.hovered(rect) {
-                (Rgba::hex(0x4B5162), COLOR_TEXT_PRIMARY)
-            } else if action != RemapAction::Passthrough {
-                (Rgba::hex(0x16296B), COLOR_TEXT_PRIMARY)
-            } else {
-                (Rgba::hex(0x343844), COLOR_TEXT_PRIMARY)
-            }
-        });
-        card.y = case.bottom + 10.0;
-        // Controls without a key on the drawing.
-        let drawn = |h: &&ControlHotspot| function_key(h.cid).is_none();
-        let others: Vec<_> = shape.hotspots.iter().filter(drawn).collect();
-        let options: Vec<_> = others
-            .iter()
-            .map(|h| (h.label.as_str(), self.control == Some(h.trigger)))
-            .collect();
-        if options.is_empty() {
-            return;
-        }
-        if let Some(i) = ui.pills(card, &options) {
-            self.control = Some(others[i].trigger);
-        }
-    }
-
-    fn inspector(
-        &mut self,
-        ui: &mut Ui,
-        device: &DeviceSnapshot,
-        hotspot: &ControlHotspot,
-        (x, y, w): At,
-    ) -> f32 {
-        let config = self.data.config.clone();
-        let binding = self.binding(device, hotspot.trigger);
-        let own = binding.own(&config).is_some();
-        let action = binding.effective(&config);
-        let mut card = ui.card(Id("inspector", 0), x, y, w, &hotspot.label);
-        let origin = match (own, &action) {
-            (true, _) => "Set here",
-            (false, RemapAction::Passthrough) => "Not changed",
-            (false, _) => "Inherited from a more general setting",
-        };
-        let title = action_label(&config, &action);
-        let control = ui.label(&mut card, &title, origin, 312.0);
+        action: &RemapAction,
+        origin: &str,
+        own: bool,
+    ) -> Option<Press> {
+        let title = action_label(&self.data.config, action);
+        let control = ui.label(card, &title, origin, 312.0);
         let button = |i: f32, w: f32| RectF::xywh(control.right - i, control.top, w, 28.0);
+        let mut press = None;
         if ui.button(button(110.0, 110.0), "Change", Style::Primary) {
-            let target = Target::Control(binding.clone());
-            self.picker = Some(Picker::new(target, &hotspot.label, &action));
-            self.scroll = 0.0;
+            press = Some(Press::Change);
         }
         if own && ui.button(button(188.0, 72.0), "Reset", Style::Normal) {
-            let binding = binding.clone();
-            self.edit(move |config| binding.store(config, None));
+            press = Some(Press::Reset);
         }
         let held = matches!(
             action,
@@ -440,6 +401,38 @@ impl Studio {
         );
         if !held && ui.button(button(266.0, 72.0), "Try it", Style::Normal) {
             self.outbox.push(DeckEvent::Run(action.clone()));
+        }
+        press
+    }
+
+    pub(super) fn inspector(
+        &mut self,
+        ui: &mut Ui,
+        device: &DeviceSnapshot,
+        hotspot: &ControlHotspot,
+        binding: Binding,
+        (x, y, w): At,
+    ) -> f32 {
+        let config = self.data.config.clone();
+        let own = binding.own(&config).is_some();
+        let action = binding.effective(&config);
+        let mut card = ui.card(Id("inspector", 0), x, y, w, &hotspot.label);
+        let origin = match (own, &action) {
+            (true, _) => "Set here",
+            (false, RemapAction::Passthrough) => "Not changed",
+            (false, _) => "Inherited from a more general setting",
+        };
+        match self.action_row(ui, &mut card, &action, origin, own) {
+            Some(Press::Change) => {
+                let target = Target::Control(binding.clone());
+                self.picker = Some(Picker::new(target, &hotspot.label, &action));
+                self.scroll = 0.0;
+            }
+            Some(Press::Reset) => {
+                let binding = binding.clone();
+                self.edit(move |config| binding.store(config, None));
+            }
+            None => {}
         }
         if !is_reported(device, hotspot.trigger) {
             let text = "This device does not report the control, so an assignment may not respond.";
@@ -546,26 +539,4 @@ impl Studio {
             self.edit(move |config| binding.store(config, Some(action)));
         }
     }
-}
-
-/// Draws a keyboard. `face` handles input on a key and returns its color and that of its text.
-pub(super) fn draw_keyboard(
-    ui: &mut Ui,
-    kind: SilhouetteKind,
-    (x, y, w): At,
-    mut face: impl FnMut(&mut Ui, &keys::Key, RectF) -> (Rgba, Rgba),
-) -> RectF {
-    let (unit, left, top, case) = art::draw_case(&mut ui.cv, kind, x, y, w);
-    for key in keys::layout(kind) {
-        let rect = RectF::xywh(
-            left + key.rect.left * unit + 1.0,
-            top + key.rect.top * unit + 1.0,
-            key.rect.width() * unit - 2.0,
-            key.rect.height() * unit - 2.0,
-        );
-        let (fill, text) = face(ui, &key, rect);
-        ui.cv.fill_rounded_rect(rect, 4.0, fill);
-        ui.text(rect, keys::cap(key.name), F::Mono, text, Center);
-    }
-    case
 }

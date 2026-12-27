@@ -1,23 +1,14 @@
-//! Pointer speed, scrolling, haptic feedback and Easy-Switch.
+//! Pointer speed, scrolling, power mode and Easy-Switch.
 
 use super::*;
+use crate::hid::features::mouse::power_rate;
 use crate::types::{
-    DpiProfile, DpiStage, DpiState, HapticTrigger, HapticTriggerConfig, HapticWaveform,
-    SensorSettings, ThumbwheelMode, WheelMode, MAX_DPI_STAGES,
+    DpiProfile, DpiStage, DpiState, PowerPerformanceMode, ReportRateState, SensorSettings,
+    ThumbwheelMode, WheelMode, MAX_DPI_STAGES,
 };
 
 /// HID++ feature that can set the two axes apart.
 const EXTENDED_DPI: u16 = 0x2202;
-
-type TriggerField = fn(&mut HapticTriggerConfig) -> &mut HapticTrigger;
-const HAPTIC_TRIGGERS: [(&str, TriggerField); 6] = [
-    ("Pointing at a ring bubble", |t| &mut t.ring_hover),
-    ("Choosing a ring bubble", |t| &mut t.ring_select),
-    ("Changing DPI", |t| &mut t.dpi_change),
-    ("Switching computers", |t| &mut t.host_switch),
-    ("Changing the wheel mode", |t| &mut t.smartshift_toggle),
-    ("Low battery", |t| &mut t.low_battery),
-];
 
 /// Logarithmic ruler: every doubling of the speed takes the same distance.
 struct Ruler {
@@ -70,18 +61,20 @@ impl Studio {
         if device.report_rate.is_some() || device.sensor.is_some() {
             columns.place(|at| self.sensor_card(ui, device, at));
         }
+        if let Some(rate) = power_mode_rates(device) {
+            columns.place(|at| self.power_card(ui, device, rate, at));
+        }
         if device.thumbwheel.is_some() {
             columns.place(|at| self.thumbwheel_card(ui, device, at));
         }
         if device.host_switch.is_some() {
             columns.place(|at| self.hosts_card(ui, device, at));
         }
-        columns.place(|at| device_card(ui, device, at));
-        let y = columns.bottom();
-        if device.haptic.as_ref().is_some_and(|h| h.supported) {
-            return self.haptics_card(ui, device, (x, y, w));
+        if device.keyboard_features.is_some() {
+            columns.place(|at| self.keyboard_card(ui, device, at));
         }
-        y
+        columns.place(|at| device_card(ui, device, at));
+        columns.bottom()
     }
 
     fn dpi_card(
@@ -329,7 +322,42 @@ impl Studio {
         ui.end_card(card)
     }
 
-    fn hosts_card(&mut self, ui: &mut Ui, device: &DeviceSnapshot, (x, y, w): At) -> f32 {
+    fn power_card(
+        &mut self,
+        ui: &mut Ui,
+        device: &DeviceSnapshot,
+        rate: &ReportRateState,
+        (x, y, w): At,
+    ) -> f32 {
+        use PowerPerformanceMode::*;
+        let mut card = ui.card(Id("power", 0), x, y, w, "Power Mode");
+        let modes = [Performance, Endurance];
+        let hz = modes.map(|mode| power_rate(mode, &rate.supported_hz));
+        let row = card.row(34.0);
+        let options = [0, 1].map(|i| (modes[i].label(), hz[i] == Some(rate.current_hz)));
+        if let Some(i) = ui.segmented(row, &options) {
+            let command = HardwareCommand::SetPowerMode {
+                device_id: device.id.clone(),
+                mode: modes[i],
+            };
+            self.save(&device.id, command);
+        }
+        card.y += 8.0;
+        let text = format!(
+            "HI reports {} times a second. LO reports {} times to make the battery last longer.",
+            hz[0].unwrap_or_default(),
+            hz[1].unwrap_or_default()
+        );
+        ui.note(&mut card, &text);
+        ui.end_card(card)
+    }
+
+    pub(super) fn hosts_card(
+        &mut self,
+        ui: &mut Ui,
+        device: &DeviceSnapshot,
+        (x, y, w): At,
+    ) -> f32 {
         let mut card = ui.card(Id("hosts", 0), x, y, w, "Easy-Switch");
         if let Some(hosts) = &device.host_switch {
             for i in 0..hosts.num_hosts {
@@ -356,78 +384,18 @@ impl Studio {
         }
         ui.end_card(card)
     }
+}
 
-    fn haptics_card(&mut self, ui: &mut Ui, device: &DeviceSnapshot, (x, y, w): At) -> f32 {
-        let mut card = ui.card(Id("haptics", 0), x, y, w, "Haptic feedback");
-        let Some(haptic) = &device.haptic else {
-            return ui.end_card(card);
-        };
-        let (mut enabled, mut level) = (haptic.enabled, haptic.level);
-        if ui.toggle(&mut card, "Vibration", "", enabled) {
-            enabled = !enabled;
-        }
-        let show = |v: f32| format!("{v:.0}%");
-        let value = f32::from(level);
-        if let Some(v) = ui.slider_row(
-            &mut card,
-            Id("haptic-level", 0),
-            "Strength",
-            value,
-            (0.0, 100.0),
-            show,
-        ) {
-            level = v.round() as u8;
-        }
-        if (enabled, level) != (haptic.enabled, haptic.level) {
-            let command = HardwareCommand::SetHaptic {
-                device_id: device.id.clone(),
-                enabled,
-                level,
-            };
-            self.save(&device.id, command);
-        }
-        let waveforms = HapticWaveform::all_presets();
-        ui.note(&mut card, "Try a waveform");
-        let options: Vec<_> = waveforms.iter().map(|w| (w.label(), false)).collect();
-        if let Some(i) = ui.pills(&mut card, &options) {
-            self.outbox
-                .push(DeckEvent::Hardware(HardwareCommand::PlayHapticWaveform {
-                    device_id: Some(device.id.clone()),
-                    waveform: waveforms[i],
-                }));
-        }
-        ui.note(&mut card, "Vibrate when");
-        let mut triggers = self.saved(&device.id).haptic_triggers;
-        let mut changed = false;
-        for (i, (title, field)) in HAPTIC_TRIGGERS.into_iter().enumerate() {
-            let trigger = field(&mut triggers);
-            let control = ui.label(&mut card, title, "", 220.0);
-            let menu = RectF {
-                right: control.right - 56.0,
-                ..control
-            };
-            let current = waveforms.iter().position(|w| *w == trigger.waveform);
-            let names = || waveforms.iter().map(|w| w.label().to_owned()).collect();
-            let label = trigger.waveform.label();
-            if let Some(i) = ui.select(Id("haptic-trigger", i), menu, label, current, names) {
-                trigger.waveform = waveforms[i];
-                changed = true;
-            }
-            let area = RectF {
-                left: control.right - 44.0,
-                ..control
-            };
-            ui.switch(control.right, control.center().1, trigger.enabled);
-            if ui.clicked(area) {
-                trigger.enabled = !trigger.enabled;
-                changed = true;
-            }
-        }
-        if changed {
-            self.edit_device(&device.id, move |d| d.haptic_triggers = triggers);
-        }
-        ui.end_card(card)
-    }
+/// The report rates of a wireless gaming mouse that can trade some of them for battery life.
+fn power_mode_rates(device: &DeviceSnapshot) -> Option<&ReportRateState> {
+    let rate = device.report_rate.as_ref()?;
+    let [high, low] = [
+        PowerPerformanceMode::Performance,
+        PowerPerformanceMode::Endurance,
+    ]
+    .map(|mode| power_rate(mode, &rate.supported_hz));
+    let useful = low.is_some() && high > low;
+    (device.battery.is_some() && !device.is_mx_series() && useful).then_some(rate)
 }
 
 fn draw_ruler(ui: &mut Ui, ruler: &Ruler, dpi: &DpiState, line: RectF) {
@@ -544,7 +512,7 @@ fn stage_editor(
     }
 }
 
-fn device_card(ui: &mut Ui, device: &DeviceSnapshot, (x, y, w): At) -> f32 {
+pub(super) fn device_card(ui: &mut Ui, device: &DeviceSnapshot, (x, y, w): At) -> f32 {
     let mut card = ui.card(Id("device", 0), x, y, w, "Device");
     let mut line = |title: &str, value: &str| {
         let row = card.row(24.0);

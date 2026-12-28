@@ -100,4 +100,4 @@ A wrong command can leave a device unusable. These rules have no exceptions:
 - Add a line under "Unreleased" in [`CHANGELOG.md`](CHANGELOG.md) if users will notice the change.
 - Go through the checklist in the pull request template.
 
-Contributions are published under the [MIT license](LICENSE) of the project.
+Contributions are published under the [PolyForm Noncommercial License 1.0.0](LICENSE.md) of the project.

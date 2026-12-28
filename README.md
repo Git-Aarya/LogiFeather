@@ -8,7 +8,7 @@
 
 [![CI](https://github.com/Git-Aarya/LogiFeather/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Git-Aarya/LogiFeather/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Git-Aarya/LogiFeather?color=0047FF&labelColor=17191D)](https://github.com/Git-Aarya/LogiFeather/releases)
-[![License: MIT](https://img.shields.io/badge/license-MIT-0047FF?labelColor=17191D)](LICENSE)
+[![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/license-PolyForm_Noncommercial_1.0.0-0047FF?labelColor=17191D)](LICENSE.md)
 [![Windows x64](https://img.shields.io/badge/Windows-x64-0047FF?labelColor=17191D)](#quick-start)
 [![Rust](https://img.shields.io/badge/Rust-2021-0047FF?labelColor=17191D&logo=rust)](Cargo.toml)
 [![Executable size: 1.6 MB](https://img.shields.io/badge/executable-1.6_MB-0047FF?labelColor=17191D)](#comparison)
@@ -81,7 +81,7 @@ LogiFeather uses about **6.5 MB of private memory in the tray** and about **10.5
 | Per-app profiles | Yes | Yes | Yes | No |
 | Actions Ring and Flow | Yes | No | Yes | No |
 | Firmware updates | No, on purpose | Yes | Yes | No |
-| Open source | Yes, MIT | No | No | No |
+| Source available | Yes, noncommercial | No | No | No |
 
 Keep the vendor software at hand for firmware updates. LogiFeather never installs firmware.
 
@@ -225,6 +225,6 @@ Reports from devices we cannot test are the most useful contribution. [CONTRIBUT
 
 ## License
 
-[MIT](LICENSE)
+Free to use, change and share for anything that isn't commercial, under the [PolyForm Noncommercial License 1.0.0](LICENSE.md). Selling it, or using it to make money, isn't allowed. Contributions are welcome and are published under the same terms.
 
-LogiFeather is an independent open-source project and is not affiliated with or endorsed by Logitech. Logitech, Logi, G HUB, Logi Options+, LIGHTSPEED, LIGHTSYNC, Logi Bolt and the product names are trademarks of their owner.
+LogiFeather is an independent source-available project and is not affiliated with or endorsed by Logitech. Logitech, Logi, G HUB, Logi Options+, LIGHTSPEED, LIGHTSYNC, Logi Bolt and the product names are trademarks of their owner.
